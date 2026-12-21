@@ -1,0 +1,111 @@
+# This SDK exposes C++ types across a Windows DLL boundary. Never guess the SDK
+# from the compiler's system search path, nor mix headers/libraries from two kits.
+set(SIMONE_SDK_ROOT "$ENV{SIMONE_SDK_ROOT}" CACHE PATH "Root of the NEVC SimOne C++ kit")
+if(NOT IS_DIRECTORY "${SIMONE_SDK_ROOT}")
+    message(FATAL_ERROR "ADAS_WITH_SIMONE requires SIMONE_SDK_ROOT (cache or environment) pointing to an installed kit. See docs/simone.md.")
+endif()
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "The supported NEVC SimOne target needs Visual Studio x64. Use -A x64; see docs/simone.md.")
+endif()
+# Select one coherent header/library set. Do not let a previous configure
+# supply a cached path from another version of the simulator.
+set(_sdk_headers SimOneServiceAPI.h SimOnePNCAPI.h SimOneHDMapAPI.h
+    SimOneSensorAPI.h SimOneEvaluationAPI.h SSD/SimPoint3D.h public/MHDMap.h Service/SimOneIOStruct.h)
+unset(_simone_inc CACHE)
+unset(_simone_lib CACHE)
+set(_kit_found FALSE)
+foreach(root IN ITEMS "${SIMONE_SDK_ROOT}" "${SIMONE_SDK_ROOT}/SimOneAPI"
+                      "${SIMONE_SDK_ROOT}/SimOne/SimOneAPI")
+    set(_inc "${root}/include")
+    if(NOT EXISTS "${_inc}/SimOneServiceAPI.h")
+        continue()
+    endif()
+    set(_complete TRUE)
+    foreach(header IN LISTS _sdk_headers)
+        if(NOT EXISTS "${_inc}/${header}")
+            set(_complete FALSE)
+            message(STATUS "Missing NEVC header ${_inc}/${header}")
+        endif()
+    endforeach()
+    if(NOT _complete)
+        continue()
+    endif()
+    foreach(dir IN ITEMS WinLibs lib/Win64 lib/x64 lib Libs)
+        set(_libs "${root}/${dir}")
+        if(NOT EXISTS "${_libs}/SimOneAPI.lib" OR NOT EXISTS "${_libs}/SSD.lib")
+            continue()
+        endif()
+        foreach(map_name IN ITEMS HDMapModule HDMapModule2.0)
+            if(EXISTS "${_libs}/${map_name}.lib")
+                set(_map "${map_name}")
+                set(_kit_found TRUE)
+                break()
+            endif()
+        endforeach()
+        if(_kit_found)
+            break()
+        endif()
+    endforeach()
+    if(_kit_found)
+        break()
+    endif()
+endforeach()
+if(NOT _kit_found)
+    message(FATAL_ERROR "No complete NEVC kit in SIMONE_SDK_ROOT. Need matching headers and SimOneAPI, HDMapModule (or HDMapModule2.0), SSD x64 import libraries in ONE directory. See docs/simone.md.")
+endif()
+set(_simone_inc "${_inc}")
+set(_link "${_libs}/SimOneAPI.lib" "${_libs}/${_map}.lib" "${_libs}/SSD.lib")
+message(STATUS "NEVC headers: ${_inc}, imports: ${_link}")
+
+# Only use newer initialization if both its declaration and link symbol exist.
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_INCLUDES "${_inc}")
+set(CMAKE_REQUIRED_LIBRARIES "${_libs}/SimOneAPI.lib")
+set(CMAKE_REQUIRED_DEFINITIONS -DNOMINMAX -D_ITERATOR_DEBUG_LEVEL=0)
+unset(ADAS_HAS_TIMED_INIT CACHE)
+check_cxx_source_compiles([=[
+    #include <SimOneServiceAPI.h>
+    int main() {
+        return SimOneAPI::InitSimOneAPIWithTimeOut("0",true,"127.0.0.1",23789,15000) ? 0 : 1;
+    }
+]=] ADAS_HAS_TIMED_INIT)
+cmake_pop_check_state()
+if(NOT ADAS_HAS_TIMED_INIT)
+    message(STATUS "Using legacy InitSimOneAPI (guard blocking calls with scripts/run_simone.py)")
+endif()
+
+# Only the adapter imports the simulator. The native front end can report
+# missing dependencies on machines where the system loader would abort.
+add_library(simone_nevc MODULE src/simone.cpp src/simone_map.cpp src/simone_entry.cpp)
+target_include_directories(simone_nevc SYSTEM PRIVATE "${_inc}")
+target_link_libraries(simone_nevc PRIVATE adas ${_link})
+if(ADAS_HAS_TIMED_INIT)
+    target_compile_definitions(simone_nevc PRIVATE ADAS_HAS_TIMED_INIT)
+endif()
+adas_app(simone_adas src/simone_main.cpp)
+add_dependencies(simone_adas simone_nevc)
+target_compile_definitions(simone_adas PRIVATE _WIN32_WINNT=0x0602 ADAS_HDMAP_FILE="${_map}.dll")
+if(BUILD_TESTING)
+    # Exercise conversions on genuine SDK structures without loading platform DLLs.
+    add_executable(simone_conversion tests/simone_conversion.cpp)
+    target_link_libraries(simone_conversion PRIVATE adas)
+    target_include_directories(simone_conversion SYSTEM PRIVATE "${_simone_inc}")
+    add_test(NAME sdk_conversion COMMAND simone_conversion)
+    # Use the production frame loop and exact SDK declarations. Only this test
+    # target supplies in-process simulator and map responses. No import library.
+    add_executable(simone_session tests/simone_session.cpp src/simone.cpp)
+    target_compile_definitions(simone_session PRIVATE ADAS_OFFLINE_FIXTURE)
+    target_link_libraries(simone_session PRIVATE adas)
+    target_include_directories(simone_session SYSTEM PRIVATE "${_simone_inc}")
+    add_test(NAME sdk_session COMMAND simone_session)
+    # Apply serialized commands to a kinematic plant and feed the resulting
+    # measurements back into the session. This fixture never ships in the client.
+    add_executable(simone_driving tests/simone_driving.cpp src/simone.cpp)
+    target_compile_definitions(simone_driving PRIVATE ADAS_OFFLINE_FIXTURE)
+    target_link_libraries(simone_driving PRIVATE adas)
+    target_include_directories(simone_driving SYSTEM PRIVATE "${_simone_inc}")
+    add_test(NAME sdk_closed_loop COMMAND simone_driving)
+    set_tests_properties(sdk_closed_loop PROPERTIES TIMEOUT 60)
+endif()

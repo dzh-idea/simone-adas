@@ -1,0 +1,59 @@
+name: C++17 control and scenario tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gnu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Configure and build the offline controller
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          cmake --build build --parallel 3
+      - name: Check every scenario family and both lane controllers
+        run: |
+          ctest --test-dir build --timeout 120 -j 2 --output-on-failure --output-junit results.xml
+          python scripts/measure.py build/results.xml build/measurements.md
+          ./build/adas_offline --task all --config config/default.conf --trace build/trace.csv
+          ./build/legacy/lka/lka_replay --replay legacy/lka/examples/road.csv legacy/lka/examples/frames.csv
+          ./build/legacy/lka/lka_compare --closed-loop --calibrated
+
+  msvc:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify the Visual Studio build without the SDK
+        shell: pwsh
+        run: ./scripts/verify.ps1
+      - name: Validate the scenario report
+        run: python scripts/measure.py build/results.xml build/measurements.md
