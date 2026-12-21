@@ -61,7 +61,7 @@ dt_s=0.0500 duration_s=59.6000 stopped_s=10.2500 reverse_m=8.9565 shifts=2 min_g
 
 ```text
 dt_s=0.0500 duration_s=59.1500 stopped_s=10.2500 reverse_m=8.0074 shifts=2 min_gap_m=0.1656 min_edge_m=0.2732 bay_yaw_error_rad=0.0018 final_error_m=0.0013 bay_center_error_m=0.0023 exit_yaw_rad=0.0000 contact=0 line_gap_m=0.3013 sensors=1 obstacle_hold=0 predicted=0 dropout=0 gps_loss=0 phase=6
-dt_s=0.0200 duration_s=65.8400 stopped_s=10.2200 reverse_m=8.1238 shifts=2 min_gap_m=0.1982 min_edge_m=0.2764 bay_yaw_error_rad=0.0020 final_error_m=0.0073 bay_center_error_m=0.2916 exit_yaw_rad=0.0000 contact=0 line_gap_m=0.3073 sensors=0 obstacle_hold=1 predicted=1 dropout=1 gps_loss=1 phase=6
+dt_s=0.0200 duration_s=65.4600 stopped_s=10.2200 reverse_m=7.8723 shifts=2 min_gap_m=0.2092 min_edge_m=0.3725 bay_yaw_error_rad=0.0038 final_error_m=0.0066 bay_center_error_m=0.2189 exit_yaw_rad=0.0000 contact=0 line_gap_m=0.3066 sensors=0 obstacle_hold=1 predicted=1 dropout=1 gps_loss=1 phase=6
 dt_s=0.0800 duration_s=59.6800 stopped_s=10.2400 reverse_m=8.1348 shifts=2 min_gap_m=0.2514 min_edge_m=0.2764 bay_yaw_error_rad=0.0012 final_error_m=0.0034 bay_center_error_m=0.0052 exit_yaw_rad=0.0000 contact=0 line_gap_m=0.3034 sensors=1 obstacle_hold=0 predicted=0 dropout=0 gps_loss=0 phase=6
 dt_s=0.0500 duration_s=57.1500 stopped_s=10.2500 reverse_m=7.0105 shifts=2 min_gap_m=0.1751 min_edge_m=0.5239 bay_yaw_error_rad=0.0020 final_error_m=0.0010 bay_center_error_m=0.6033 exit_yaw_rad=0.0000 contact=0 line_gap_m=0.3010 sensors=1 obstacle_hold=0 predicted=0 dropout=0 gps_loss=0 phase=6
 ```

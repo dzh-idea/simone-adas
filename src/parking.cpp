@@ -153,10 +153,21 @@ bool Parking::plan(const Frame& f) {
         // to enter. Search alternative turning radii, stand-offs and stopping poses.
         const double back = std::min(1.2, (bay.length - c.front - c.rear) / 2 - 0.10);
         const double towardRoad = std::min(0.25, (bay.width - c.width) / 2 - 0.10);
-        for (Vec adjustment : {Vec{}, Vec{0.3, 0}, Vec{0.6, 0}, Vec{back, 0}, Vec{0., towardRoad},
-                               Vec{back, towardRoad}}) {
-            if (!parallel && adjustment.y != 0)
+        // Keep the centre first. In a parallel bay, a small offset towards
+        // the aisle can free the front corner with less rearward displacement.
+        // Use the tightest turn for that trial and demand extra static reserve.
+        struct Trial {
+            Vec offset;
+            bool diagonal = false;
+        };
+        const double step = std::min({0.10, back * 0.5, towardRoad});
+        const Trial poses[] = {{{0., 0.}}, {{2 * step, step}, true}, {{0.3, 0.}}, {{0.6, 0.}},
+                               {{back, 0.}}, {{0., towardRoad}}, {{back, towardRoad}}};
+        for (const Trial& trial : poses) {
+            const Vec adjustment = trial.offset;
+            if ((!parallel && adjustment.y != 0) || (trial.diagonal && step <= 0))
                 continue;
+            const double reserve = planMargin + (trial.diagonal ? 0.04 : 0.);
             const double stagger = adjustment.x;
             Ego target{bay.center - unit(heading) * (bodyOffset + stagger) +
                            normal * (side * adjustment.y),
@@ -165,11 +176,13 @@ bool Parking::plan(const Frame& f) {
             if (!inside(parkedCar, bay, 0.08))
                 continue;
             if (std::any_of(f.objects.begin(), f.objects.end(), [&](const Object& o) {
-                    return norm(o.vel) < 0.1 && overlaps(parkedCar, o, 0, planMargin);
+                    return norm(o.vel) < 0.1 && overlaps(parkedCar, o, 0, reserve);
                 }))
                 continue;
             for (double lateral : {0., 0.4, 0.8, 1.2, -0.4}) {
                 for (double extra : {0.15, 0., 0.5, 1.0, 2.0}) {
+                    if (trial.diagonal && extra > 0)
+                        continue;
                     const double radius = minRadius + extra;
                     const double k = side / radius;
                     const double offset = std::abs(shift) + lateral - adjustment.y;
@@ -198,7 +211,7 @@ bool Parking::plan(const Frame& f) {
                         for (const auto& point : path) {
                             const Box car = footprint(point.pose, c);
                             for (const auto& o : f.objects)
-                                if (norm(o.vel) < 0.1 && overlaps(car, o, 0, planMargin))
+                                if (norm(o.vel) < 0.1 && overlaps(car, o, 0, reserve))
                                     return false;
                         }
                         return true;

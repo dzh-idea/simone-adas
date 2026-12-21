@@ -62,18 +62,18 @@ ctest --test-dir build --output-on-failure --output-junit results.xml
 python scripts/measure.py build/results.xml build/measurements.md
 ```
 
-Choose a fresh trace filename for each run or omit `--trace`. Select `lka`, `aeb`, `acc` or `apa` to run one task. On Windows with MinGW, keep the matching runtime libraries on PATH or use the [static build flags](docs/verification.md). CTest registers **66 tests** with Python available, including 17 checks of the separate historical experiment. Three additional checks are available with the SDK.
+Choose a fresh trace filename for each run or omit `--trace`. Select `lka`, `aeb`, `acc` or `apa` to run one task. On Windows with MinGW, keep the matching runtime libraries on PATH or use the [static build flags](docs/verification.md). CTest registers **67 tests** with Python available, including 17 checks of the separate historical experiment. Three additional checks are available with the SDK.
 
 | Question | Offline evidence | Details |
 | --- | --- | --- |
 | How does steering respond to disturbances? | Across two variants of cases 04, 05, 06 and 19, worst lateral RMSE was 0.0355 m and peak deviation was 0.1530 m. | [Scenario data](docs/offline-results.md) · [PID sweep](docs/tuning.md) |
-| Does the car brake and resume? | In the short AEB demo the minimum separation was 1.80 m. The car held still for 3.80 s and resumed driving. | [Runner](apps/offline.cpp) |
+| Does the car brake and resume? | In the short AEB demo the closest gap to the stopped car was 3.90 m. The adjacent car passed at 1.80 m. The car held still for 3.80 s and resumed driving. | [Runner](apps/offline.cpp) |
 | Can it follow a moving vehicle? | The short ACC demo reached a minimum gap of 21.86 m and returned to 11.1 m/s after the lead vehicle departed. | [Control logic](docs/architecture.md) |
-| Can it park, wait and exit? | All eight parking variants met their checks. The hold interval ranged from 10.22 to 10.25 s. | [Parking geometry](docs/parking.md) · [All 41 cases](docs/scenario-matrix.md) |
+| Can it park, wait and exit? | All eight primary parking trials passed, with holds of 10.22–10.25 s. In the tightest parallel bay, the car stopped 0.60 m off centre to preserve turning space. | [Parking geometry](docs/parking.md) · [All 41 cases](docs/scenario-matrix.md) |
 
 The [hazard tests](tests/hazards.cpp) cover a vehicle crossing the planned lane between prediction samples, invalid data entering the lane estimator and a parking request with no feasible bay. The driver keeps the brakes applied after a failed search until a new mission starts.
 
-The [tests](tests) run 39 road groups twice and two parking groups four times each, giving **86 closed-loop trials**. Each group is counted once in CTest. These results describe the synthetic plant. Tire slip, brake delay, camera coverage and the actual map still need platform validation.
+The [tests](tests) run 39 road groups twice and two parking groups four times each, giving **86 closed-loop trials**. Each group is counted once in CTest. A separate test covers 42 parallel parking runs with different bay lengths, orientations and time steps. These results describe the synthetic plant. Tire slip, brake delay, camera coverage and the actual map still need platform validation.
 
 ## Historical lane-keeping experiment
 

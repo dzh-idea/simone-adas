@@ -155,7 +155,7 @@ Frame sensorInput(Frame f) {
     return f;
 }
 
-void run(Lot lot, double dt, bool interrupt) {
+void run(Lot lot, double dt, bool interrupt, bool checkCentering = false) {
     using Phase = Parking::Phase;
     auto& f = lot.f;
     const auto& c = lot.config;
@@ -283,6 +283,12 @@ void run(Lot lot, double dt, bool interrupt) {
     check(exitYaw < 0.04, "exit heading");
     check(driver.done() && f.time <= 300 && shifts == 2 && reverse > 3, "incomplete maneuver");
     check(driver.selected() && norm(driver.selected()->center - bay.center) < 0.001, "wrong bay");
+    // An unconstrained stopping pose can pass the body-inside-bay check while
+    // ending unnecessarily far back. Test both objectives together.
+    if (checkCentering) {
+        check(bayOffset < 0.24, "excessive centre offset for a medium parallel bay");
+        check(minGap > 0.19, "lost clearance while centring the vehicle");
+    }
     check(!interrupt || (brakeCheck && predicted && dropout && gpsLoss), "missing fault injection");
     check(hold >= 10 && std::isfinite(hold), "insufficient uninterrupted dwell");
     check(minGap > 0.08 && minEdge > 0.08, "collision or road edge violation");
@@ -299,8 +305,20 @@ void run(Lot lot, double dt, bool interrupt) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "sweep") {
+            for (double pitch : {5.8, 6.0, 6.2, 6.3, 6.4, 6.5, 6.8}) {
+                for (bool mirror : {false, true}) {
+                    for (double step : {0.02, 0.05, 0.08}) {
+                        std::cout << "length_m=" << pitch << " mirror=" << mirror << ' ';
+                        run(Lot(true, mirror ? -1.10 : 0.61, mirror, pitch, pitch < 6.), step,
+                            false, pitch >= 6.3 && pitch <= 6.4);
+                    }
+                }
+            }
+            return 0;
+        }
         check(argc == 2 && (std::string(argv[1]) == "07" || std::string(argv[1]) == "08"),
-              "usage: parking_tests 07|08");
+              "usage: parking_tests 07|08|sweep");
         const bool parallel = std::string(argv[1]) == "08";
         const Lot normal(parallel, 0, false, parallel ? 6.5 : 2.7);
         blocked(normal);

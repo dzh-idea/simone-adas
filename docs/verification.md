@@ -6,12 +6,12 @@ Start in a clean checkout. Run one of the builds in the [main guide](../README.m
 
 | Build | Test count with Python | Coverage |
 | --- | ---: | --- |
-| GNU C++ 15.2, Ninja, Release | 66 | Standard library core, offline scenarios, legacy comparisons |
-| GNU C++ 9.3, Ubuntu 20.04, Make | 66 | Offline Linux build and demos in a guest without a network interface |
-| MSVC 19.42 x64, Release | 66 | Same suite, native Windows paths |
-| MSVC x64 with reference import libraries, Release and Debug | 69 each | Adds SDK conversion, session lifecycle and synthetic closed-loop driving |
+| GNU C++ 15.2, Ninja, Release | 67 | Standard library core, offline scenarios, legacy comparisons |
+| GNU C++ 9.3, Ubuntu 20.04, Make | 67 | Offline Linux build and demos in a guest without a network interface |
+| MSVC 19.42 x64, Release | 67 | Same suite, native Windows paths |
+| MSVC x64 with reference import libraries, Release and Debug | 70 each | Adds SDK conversion, session lifecycle and synthetic closed-loop driving |
 
-The offline suite consists of 41 scenario groups, eight other core tests and 17 legacy checks. Three legacy tests need Python. Disabling `ADAS_BUILD_LEGACY` removes all 17. CTest includes intentional CLI rejection checks. A missing runtime is checked separately.
+The offline suite consists of 41 scenario groups, nine other core tests and 17 legacy checks. Three legacy tests need Python. Disabling `ADAS_BUILD_LEGACY` removes all 17. CTest includes intentional CLI rejection checks. A missing runtime is checked separately.
 
 On Windows, MSYS2 UCRT64 may report `Illegal byte sequence` when the assembler opens an intermediate file in a non-ASCII temporary directory. CMake may also report an unknown compiler. Keep `TEMP` and `TMP` on an ASCII-only path for that shell and configure a fresh build tree, or use the options below from the first configure step. The source path can still contain Chinese characters. The `-pipe` option passes assembly through a pipe. Static linking avoids dependencies on GNU runtime DLLs at launch. Run with the matching g++ on PATH.
 
@@ -32,9 +32,14 @@ python scripts/measure.py build/results.xml build/measurements.md
 python scripts/plot_trace.py build/trace.csv build/overview.png
 ```
 
-The demo CSV includes four separate clocks. It has 475 lane-keeping, 180 emergency braking, 720 cruise and 1,223 parking samples with the default configuration. The launch summary measures tracking against the road. The chart shows the controller's lateral estimate, which can differ from the reference displacement. The [41-group matrix](scenario-matrix.md) covers a different set of trials.
+The demo CSV includes four separate clocks. It has 475 lane-keeping, 180 emergency braking, 720 cruise and 1,223 parking samples with the default configuration. The lane trace records `lateral_m` before each control action, including the initial 0.10 m offset. Its RMS value is 0.011176 m. The launch summary measures road displacement after the plant advances. It reports an RMSE of 0.010191 m and a peak of 0.087322 m. In the braking demo, `min_sep_m` includes the adjacent car (1.80 m). The nearest approach to the stopped vehicle ahead is 3.90 m. The [41-group matrix](scenario-matrix.md) covers a different set of trials.
 
-For detailed diagnosis, filter CTest by `scenario_24` for cut-in behavior, `boundary_regression` for the historical edge cases, `pid_sweep` for the 108-run grid or `-L legacy` for replay. Road variants 0 and 1 use 50 ms and 80 ms steps. Parking groups 07 and 08 each contain four trials. The legacy model's uncalibrated negative example is reported [separately](baseline.md).
+For detailed diagnosis, filter CTest by `scenario_24` for cut-in behavior, `boundary_regression` for the historical edge cases, `pid_sweep` for the 108-run grid or `-L legacy` for replay. Road variants 0 and 1 use 50 ms and 80 ms steps. Parking groups 07 and 08 each contain four trials. To inspect each of the 42 additional parallel parking runs, use
+`ctest --test-dir build -C Release -R "^parking_clearance$" -V`. The extra sweep varies the bay length from 5.8 to 6.8 m, mirrors the approach and uses 20, 50 and 80 ms time steps. In the 6.3 and 6.4 m bays it also checks a centre offset below 0.24 m and a minimum clearance above 0.19 m. For tighter bays, check all four corners against the bay and inspect `bay_center_error_m` separately from `final_error_m` at the exit.
+
+An emergency brake command can change the model's acceleration by 8 m/s² in one 50 ms step. The peak of 160 m/s³ in scenario 39 reflects that discrete transition. It gives no assurance of ride comfort or physical actuator response.
+
+The legacy model's uncalibrated negative example is reported [separately](baseline.md).
 
 ## Parking replay
 
