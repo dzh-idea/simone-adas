@@ -174,31 +174,51 @@ void follow(Run& r) {
 
 void parking(Run& r) {
     auto& f = r.f;
-    const Bay goal{{0, -5.9}, pi / 2, 5.6, 2.7};
+    const bool compact = std::string(r.task) == "compact";
+    const Bay goal = compact ? Bay{{0, -2.9}, 0, 5.8, 2.5} : Bay{{0, -5.9}, pi / 2, 5.6, 2.7};
+    const double pitch = compact ? goal.length : goal.width;
     f.ego = {{-19, -0.03}, 0.012, 0};
     f.parkingExit = Ego{{26, 0}, 0, 0};
-    for (double x : {-2.7, 2.7}) {
-        f.bays.push_back({{x, -5.9}, goal.yaw, goal.length, goal.width});
-        f.objects.push_back({{x, -5.9}, {}, goal.yaw});
+    for (double x : {-pitch, pitch}) {
+        f.bays.push_back({{x, goal.center.y}, goal.yaw, goal.length, goal.width});
+        f.objects.push_back({{x, goal.center.y}, {}, goal.yaw});
     }
     f.bays.push_back(goal);
-    for (double y : {3.8, -8.7})
+    for (double y : {compact ? 2.8 : 3.8, compact ? -4.15 : -8.7})
         f.objects.push_back({{0, y}, {}, 0, 100., 0.05, Kind::Static});
-    double dwell = 0, longest = 0;
+    double dwell = 0, longest = 0, centreError = inf, yawError = inf;
+    const bool align = compact && r.c.parkShiftBudget == 4;
     while (f.time < 300 && !r.driver.telemetry().done && !r.driver.telemetry().failed) {
         r.advance();
         const Vec center = f.ego.pos + unit(f.ego.yaw) * ((r.c.front - r.c.rear) / 2);
-        if (std::abs(f.ego.speed) < 0.01 && norm(center - goal.center) < 0.5 &&
-            std::abs(wrap(f.ego.yaw - goal.yaw)) < 0.04)
+        const double dx = norm(center - goal.center);
+        const double dyaw = std::abs(wrap(f.ego.yaw - goal.yaw));
+        const bool inside = std::abs(center.x) + (r.c.front + r.c.rear) / 2 * std::abs(std::cos(f.ego.yaw))
+                                + r.c.width / 2 * std::abs(std::sin(f.ego.yaw)) <= pitch / 2 &&
+                            std::abs(center.y - goal.center.y) +
+                                    (r.c.front + r.c.rear) / 2 * std::abs(std::sin(f.ego.yaw)) +
+                                    r.c.width / 2 * std::abs(std::cos(f.ego.yaw)) <=
+                                (compact ? goal.width : goal.length) / 2;
+        if (std::abs(f.ego.speed) < 0.01 && inside && (compact || dx < 0.5) && dyaw < 0.04) {
             dwell += dt;
-        else
+            if (dwell > longest) {
+                longest = dwell;
+                if (std::abs(f.ego.speed) < 1e-8) {
+                    centreError = dx;
+                    yawError = dyaw;
+                }
+            }
+        } else
             dwell = 0;
-        longest = std::max(longest, dwell);
     }
     double error = norm(f.ego.pos - f.parkingExit->pos), angle = std::abs(wrap(f.ego.yaw));
-    std::cout << "apa shifts=" << r.shifts << " dwell_s=" << longest << " min_sep_m=" << r.clearance
+    std::cout << r.task << " shifts=" << r.shifts << " dwell_s=" << longest
+              << " centre_error_m=" << centreError << " yaw_error_rad=" << yawError
+              << " min_sep_m=" << r.clearance
               << " exit_error_m=" << error << " exit_yaw_rad=" << angle << '\n';
-    require(r.driver.telemetry().done && r.shifts == 2 && longest >= 10 && r.clearance > 0.08 &&
+    if (align)
+        require(centreError < 0.04 && yawError < 0.012, "missed centred pose");
+    require(r.driver.telemetry().done && r.shifts == (align ? 4 : 2) && longest >= 10 && r.clearance > 0.08 &&
                 error < 0.1 && angle < 0.04 && std::abs(f.ego.speed) < 0.01, "incomplete parking");
 }
 } // namespace
@@ -208,7 +228,7 @@ int application(int argc, char** argv) try {
     for (int i = 1; i < argc; ++i) {
         std::string key = argv[i];
         if (key == "--help") {
-            std::cout << "adas_offline [--task all|lka|aeb|acc|apa] [--config FILE] [--trace NEW.csv]\n";
+            std::cout << "adas_offline [--task all|lka|aeb|acc|apa|compact] [--config FILE] [--trace NEW.csv]\n";
             return 0;
         }
         require(i + 1 < argc && argv[i + 1][0], "missing value, see --help");
@@ -221,7 +241,8 @@ int application(int argc, char** argv) try {
         else
             throw std::invalid_argument("unknown option, see --help");
     }
-    require(choice == "lka" || choice == "aeb" || choice == "acc" || choice == "apa" || choice == "all",
+    require(choice == "lka" || choice == "aeb" || choice == "acc" || choice == "apa" ||
+                choice == "compact" || choice == "all",
             "unknown task, see --help");
     Config c = config.empty() ? Config{} : Config::load(config.c_str());
     std::ofstream trace;
@@ -244,6 +265,8 @@ int application(int argc, char** argv) try {
     launch("aeb", emergency);
     launch("acc", follow);
     launch("apa", parking);
+    if (choice == "compact")
+        launch("compact", parking);
     if (trace.is_open())
         trace.close();
     return 0;

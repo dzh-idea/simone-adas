@@ -38,10 +38,28 @@ double speedEnvelope(double remaining, double finalSpeed, double decel, double d
                     std::sqrt(finalSpeed * finalSpeed + lag * lag + 2 * decel * std::max(0., remaining)) -
                         lag);
 }
+// Change speed at bounded jerk without overrunning a hard speed target.
+// With step h in deceleration, the braking sequence b, b-h, ... has n
+// positive terms. Invert its sum to avoid an acceleration discontinuity
+// on reaching zero speed. A critical target bypasses this helper entirely.
+double accelerationEnvelope(double v, double dt, double rate) {
+    const double h = rate * dt;
+    const double n = std::max(1., std::ceil(std::sqrt(0.25 + 2 * v / (dt * h)) - 0.5));
+    return v / (n * dt) + (n - 1) * h / 2;
+}
+
+double incursionBrake(double v, double dt, double previous, double grade, const Config& c) {
+    constexpr double rate = 64.; // m/s^3 for this simulated actuator
+    const double braking =
+        std::min(std::max(0., -previous) + rate * dt, accelerationEnvelope(v, dt, rate));
+    return std::clamp((braking - grade) / c.maxBrake, 0., 1.);
+}
 } // namespace
 struct Driver::State {
     double last = -inf, steer = 0, closest = 0, progressTime = 0, progressMark = -inf;
     double clearAt = -inf, brakeUntil = -inf, following = 0, lastLead = -inf;
+    double fullBrakeUntil = -inf;
+    bool resuming = false;
     double signAt = inf, posted = inf, upcoming = inf;
     bool located = false, stopForWalk = false;
     Maneuver move;
@@ -77,6 +95,7 @@ bool Driver::setRoute(const std::vector<Vec>& points) {
     state_->following = 0;
     state_->lastLead = -inf;
     state_->netAccel = 0;
+    state_->resuming = false;
     state_->fusion = {};
     state_->integral = state_->laneBias = state_->errorRate = 0;
     state_->initialized = state_->wasCamera = false;
@@ -147,6 +166,9 @@ Command Driver::roadStep(const Frame& f, double dt) {
         hold.steer = st.steer;
         return hold;
     }
+    // No measured interval at startup. Spend at most 5 ms of steering
+    // travel until consecutive samples establish the real control period.
+    const double steerDt = st.located ? dt : std::min(0.005, dt);
     st.located = true;
     st.closest = p.s;
     out_.progress = p.s;
@@ -184,7 +206,10 @@ Command Driver::roadStep(const Frame& f, double dt) {
     const double decisionDistance = std::max(24., v * (c.signalTime + c.mergeTime) + c.front);
     move.plan(f, traffic, c, p, remaining, (lineStop && line < decisionDistance) || yield);
     out_.changing = move.active();
-    out_.offset = move.offset(p.s);
+    const auto passing = move.active() ? PassRisk{} : traffic.opposingRisk(move.lane, f, c);
+    const double bias = move.direction || lineStop || yield || now <= move.dodgeUntil ?
+                        0. : passing.offset;
+    out_.offset = move.offset(p.s) + bias;
     Command cmd;
     cmd.left = move.direction > 0;
     cmd.right = move.direction < 0;
@@ -233,7 +258,10 @@ Command Driver::roadStep(const Frame& f, double dt) {
         if (!move.escaping && move.phase != Maneuver::Phase::Abort)
             speed = std::min(speed, std::max(2.2, move.span / c.mergeTime));
     }
-    bool panic = traffic.imminent || now <= move.dodgeUntil;
+    const bool incursion = now <= move.dodgeUntil;
+    bool panic = traffic.imminent;
+    bool opposing = false;
+    bool reserve = !lineStop && !yield && std::abs(r.grade) < 0.02 && dt >= 0.005 && dt <= 0.1;
     const Track* lead = nullptr;
     // Track the swept lane during a manoeuvre. Do not brake for the obstacle
     // being passed if the predicted body has already cleared it at that station.
@@ -248,12 +276,22 @@ Command Driver::roadStep(const Frame& f, double dt) {
         const double contact = ttc(gap, closing);
         const bool cutThrough = !t.overlaps(p.d, c) && (t.d - p.d) * t.lateral < 0 &&
                                 contact < c.panicTime && t.overlaps(p.d, c, contact);
-        const double future = move.offset(p.s + std::max(0., t.s - t.halfLength - 1.4));
+        const double future = move.offset(p.s + std::max(0., t.s - t.halfLength - 1.4)) + bias;
         if (!cutThrough && !t.entering(future, c) && !(t.overlaps(p.d, c) && gap < 1.2))
             continue;
         if (!lead || gap < lead->gap(c) || (gap == lead->gap(c) && t.longitudinal < lead->longitudinal))
             lead = &t;
         out_.collisionTime = std::min(out_.collisionTime, contact);
+        if (incursion) {
+            if (t.longitudinal < -2 && t.kind == Kind::Car)
+                opposing = true;
+            // Additional headway for actuator response and one sensing cycle.
+            const double braking = c.maxBrake + 9.81 * std::sin(r.grade);
+            const double approach = std::max(0., closing);
+            if (braking <= 0 || contact <= c.panicTime ||
+                gap < approach * approach / (2 * braking) + approach * (0.18 + dt) + c.gap)
+                reserve = false;
+        }
         if ((t.overlaps(p.d, c) || cutThrough) &&
             (gap <= 0 ||
              (contact < c.panicTime && closing > 2 && gap < closing * closing / (2 * c.comfort) + 0.5) ||
@@ -315,7 +353,7 @@ Command Driver::roadStep(const Frame& f, double dt) {
 
     // PID on cross-track error with heading damping and curvature feed-forward.
     // A shifted local reference is differentiable across both lane boundaries.
-    auto local = [&](double s) { return route_.at(s, move.offset(s)); };
+    auto local = [&](double s) { return route_.at(s, move.offset(s) + bias); };
     Vec a = local(p.s) - local(p.s - 1), b = local(p.s + 1) - local(p.s);
     Vec tangent = a + b;
     double refYaw = std::atan2(tangent.y, tangent.x);
@@ -323,7 +361,8 @@ Command Driver::roadStep(const Frame& f, double dt) {
     double heading = wrap(ego.yaw - refYaw);
     double k = move.active() ? 2 * dot(left(a), b) / std::max(1e-4, norm(a) * norm(b) * norm(tangent))
                              : route_.curvature(p.s + 0.1 * v * c.lookTime);
-    if (!move.active() && move.dodge == 0 && st.lane.valid && std::abs(st.lane.lateral - error) < 0.65 &&
+    if (!move.active() && move.dodge == 0 && bias == 0 && st.lane.valid &&
+        std::abs(st.lane.lateral - error) < 0.65 &&
         std::abs(wrap(st.lane.heading - heading)) < 0.18) {
         out_.cameraLane = true;
         if (st.wasCamera)
@@ -345,14 +384,23 @@ Command Driver::roadStep(const Frame& f, double dt) {
     double scale = std::clamp(8.33 / std::max(2., v), 0.45, 1.15);
     if (move.active() || v < 0.15)
         st.integral = 0;
+    // During a short stopping manoeuvre the yaw must change before the
+    // remaining travel vanishes. Boost lateral feedback only while the front
+    // corner still has room inside the selected corridor.
+    double lateralGain = c.kp;
+    if (incursion && move.dodge != 0 && !move.active()) {
+        const double front = (p.d - move.lane) + c.front * std::sin(heading);
+        const double room = std::abs(move.dodge) - std::abs(front);
+        lateralGain *= 1 + 0.5 * std::clamp(room / 0.3, 0., 1.);
+    }
     double proposed = std::clamp(st.integral + error * dt, -1.2, 1.2);
     double angle = std::atan(c.wheelbase * k) -
-                   scale * (c.headingGain * heading + scale * (c.kp * error + c.kd * st.errorRate) +
+                   scale * (c.headingGain * heading + scale * (lateralGain * error + c.kd * st.errorRate) +
                             c.ki * proposed);
     if (v >= 0.15 && !move.active() && (std::abs(angle) < c.maxSteer || error * angle > 0))
         st.integral = proposed;
     angle = std::clamp(angle, -c.maxSteer, c.maxSteer);
-    st.steer += std::clamp(angle - st.steer, -c.steerRate * dt, c.steerRate * dt);
+    st.steer += std::clamp(angle - st.steer, -c.steerRate * steerDt, c.steerRate * steerDt);
     cmd.steer = st.steer;
 
     // After a hard stop, do not creep back toward a stationary hazard just
@@ -360,7 +408,9 @@ Command Driver::roadStep(const Frame& f, double dt) {
     if (now < st.brakeUntil && lead && lead->gap(c) < 5 && std::abs(lead->longitudinal) < 0.35 &&
         lead->overlaps(p.d, c))
         panic = true;
-    if (panic)
+    if (panic || (incursion && !reserve))
+        st.fullBrakeUntil = now + c.clearTime;
+    if (panic || incursion)
         st.brakeUntil = now + c.clearTime;
     out_.emergency = now < st.brakeUntil;
     out_.done = remaining <= 0.12 && remaining >= -1 && v < 0.08;
@@ -386,9 +436,24 @@ Command Driver::roadStep(const Frame& f, double dt) {
         const double smooth = st.netAccel + std::clamp(demand - st.netAccel, -jerk * dt, jerk * dt);
         requested = std::min(smooth, (speed - v) / dt);
     }
+    // Release of an emergency hold or disappearance of a lead may
+    // otherwise command full throttle in a single sample. An upper bound
+    // on positive acceleration never delays braking or raises a speed cap.
+    const bool lostLead = !lead && st.previousU >= 0.35 && now - st.lastLead < 1.25 &&
+                          !move.active() && !move.direction;
+    if (out_.emergency || lostLead)
+        st.resuming = true;
+    else if (requested <= 0 || regulate)
+        st.resuming = false;
+    if (requested > 0 && !out_.emergency && st.resuming) {
+        const double taper = accelerationEnvelope(out_.target - v, dt, 4.);
+        requested = std::min({requested, std::max(0., st.netAccel) + 4 * dt, taper});
+    }
     const double accel = requested + grade;
     if (out_.emergency) {
         cmd.brake = 1;
+        if (incursion && opposing && reserve && now > st.fullBrakeUntil && v > 1e-5)
+            cmd.brake = incursionBrake(v, dt, st.netAccel, grade, c);
         reason = "aeb";
     } else if (out_.target < 0.01 && v < (queueStop ? 0.002 : 0.1))
         cmd.brake = 0.45;
@@ -399,6 +464,23 @@ Command Driver::roadStep(const Frame& f, double dt) {
         cmd.brake = std::min({1., -accel / c.maxBrake, bound / c.maxBrake});
     } else
         cmd.throttle = std::min(1., accel / c.maxAccel);
+    if (!out_.emergency && !out_.done && !move.active()) {
+        const double risk = passing.deceleration;
+        if (risk > 0) {
+            // A close pass alone is not evidence of a lane incursion.
+            // Keep rolling at a speed from which the nominal gap is enough
+            // to stop with service braking. An observed threat takes priority.
+            st.resuming = true;
+            const double crawl = std::sqrt(2 * c.gap * c.comfort);
+            const double excess = std::max(0., v - crawl);
+            const double initial = risk >= c.maxBrake ? -c.maxBrake : st.netAccel;
+            const double pressure = incursionBrake(excess, dt, initial, grade, c);
+            const double limit = std::clamp((risk - grade) / c.maxBrake, 0., 1.);
+            cmd.throttle = 0;
+            cmd.brake = std::max(cmd.brake, std::min(limit, pressure));
+            reason = "opposing-pass";
+        }
+    }
     st.netAccel = std::max(-v / dt, c.maxAccel * cmd.throttle - c.maxBrake * cmd.brake - grade);
     out_.state = reason;
     return cmd;

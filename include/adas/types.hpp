@@ -52,6 +52,7 @@ struct Config {
     double queueGap = 11.3, horizon = 6.0, panicTime = 1.15, mergeTime = 3.5;
     double signalTime = 1.0, lineMargin = 0.24, clearTime = 0.45, lookTime = 0.65;
     double kp = 0.17, ki = 0.012, kd = 0.065, headingGain = 1.25;
+    int parkShiftBudget = 2;    // 2 for direct entry/exit, 4 to permit stationary alignment moves
     double parkSearchWindow = 8; // seconds of continuous, valid but infeasible observations
     void validate() const;
     static Config load(const char* path);

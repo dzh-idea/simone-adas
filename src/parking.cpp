@@ -114,6 +114,13 @@ Parking::Path Parking::arc(Ego start, double k, double length) {
     return path;
 }
 
+Parking::Path Parking::reversed(const Path& path) {
+    Path result(path.rbegin(), path.rend());
+    for (auto& p : result)
+        p.s = path.back().s - p.s;
+    return result;
+}
+
 bool Parking::plan(const Frame& f) {
     const Config& c = config_;
     const Ego exit = *f.parkingExit;
@@ -159,20 +166,40 @@ bool Parking::plan(const Frame& f) {
         struct Trial {
             Vec offset;
             bool diagonal = false;
+            double extraMargin = 0.;
+            bool gentle = false;
         };
         const double step = std::min({0.10, back * 0.5, towardRoad});
-        const Trial poses[] = {{{0., 0.}}, {{2 * step, step}, true}, {{0.3, 0.}}, {{0.6, 0.}},
+        std::vector<Trial> poses = {{{0., 0.}}, {{2 * step, step}, true, 0.04}, {{0.3, 0.}}, {{0.6, 0.}},
                                {{back, 0.}}, {{0., towardRoad}}, {{back, towardRoad}}};
+        // A centred dwell need not coincide with the change of direction.
+        // Search a straight pull-up from farther back. During the turn the
+        // body may overhang a painted end line, but never a physical obstacle.
+        const bool align = parallel && c.parkShiftBudget > 2;
+        if (c.parkShiftBudget > 2)
+            poses.resize(1);
+        if (align) {
+            // Prefer additional clearance over a shorter correction. The
+            // original static margin remains mandatory for every candidate.
+            const double limit = std::min(1.5, bay.length - c.front - c.rear);
+            for (double extra : {0.13, 0.10, 0.04, 0.})
+                for (double distance = 0.10; distance <= limit + 1e-9; distance += 0.05) {
+                    poses.push_back({{distance, 0.}, false, extra});
+                    if (extra > 0.10)
+                        poses.push_back({{distance, 0.}, false, extra, true});
+                }
+        }
         for (const Trial& trial : poses) {
             const Vec adjustment = trial.offset;
             if ((!parallel && adjustment.y != 0) || (trial.diagonal && step <= 0))
                 continue;
-            const double reserve = planMargin + (trial.diagonal ? 0.04 : 0.);
+            const double reserve = planMargin + trial.extraMargin;
             const double stagger = adjustment.x;
             Ego target{bay.center - unit(heading) * (bodyOffset + stagger) +
                            normal * (side * adjustment.y),
                        heading};
-            const Box parkedCar = footprint(target, c);
+            const Ego centre{bay.center - unit(heading) * bodyOffset, heading};
+            const Box parkedCar = footprint(align ? centre : target, c);
             if (!inside(parkedCar, bay, 0.08))
                 continue;
             if (std::any_of(f.objects.begin(), f.objects.end(), [&](const Object& o) {
@@ -190,8 +217,22 @@ bool Parking::plan(const Frame& f) {
                     if (parallel) {
                         if (offset <= 0.15 || offset >= 2 * radius)
                             continue;
-                        const double angle = std::acos(1 - offset / (2 * radius));
-                        departure.push_back(arc(target, k, angle * radius));
+                        // A larger initial radius reduces rear-corner swing at
+                        // the kerb. Subtract the extra rise of the lead arc from
+                        // the two-arc connection. All joins are tangent, with a
+                        // steer-rate-limited stop at each change of curvature.
+                        const double leadRadius = 3 * radius;
+                        const double lead = trial.gentle ? std::atan(c.rear / (2 * radius)) : 0.;
+                        const double rise = (leadRadius - radius) * (1 - std::cos(lead));
+                        if (offset <= rise)
+                            continue;
+                        const double angle = std::acos(1 - (offset - rise) / (2 * radius));
+                        if (angle <= lead)
+                            continue;
+                        if (trial.gentle)
+                            departure.push_back(arc(target, side / leadRadius, lead * leadRadius));
+                        const Ego start = trial.gentle ? departure.back().back().pose : target;
+                        departure.push_back(arc(start, k, (angle - lead) * radius));
                         departure.push_back(arc(departure.back().back().pose, -k, angle * radius));
                     } else {
                         const double turn = wrap(heading - exit.yaw) * side;
@@ -224,12 +265,18 @@ bool Parking::plan(const Frame& f) {
                     if (!clearPath(approach) || !clearPath(finish))
                         continue;
 
+                    Path pullUp;
+                    if (align && stagger > 0) {
+                        pullUp = arc(target, 0., stagger);
+                        if (!clearPath(pullUp))
+                            continue;
+                    }
                     legs_.push_back({std::move(approach), Phase::Approach, Gear::Drive});
-                    for (auto it = departure.rbegin(); it != departure.rend(); ++it) {
-                        Path entry(it->rbegin(), it->rend());
-                        for (auto& p : entry)
-                            p.s = it->back().s - p.s;
-                        legs_.push_back({std::move(entry), Phase::Enter, Gear::Reverse});
+                    for (auto it = departure.rbegin(); it != departure.rend(); ++it)
+                        legs_.push_back({reversed(*it), Phase::Enter, Gear::Reverse});
+                    if (!pullUp.empty()) {
+                        legs_.push_back({pullUp, Phase::Enter, Gear::Drive});
+                        legs_.push_back({reversed(pullUp), Phase::Depart, Gear::Reverse});
                     }
                     for (auto& path : departure)
                         legs_.push_back({std::move(path), Phase::Depart, Gear::Drive});
@@ -276,9 +323,27 @@ Parking::Sample Parking::project(const Path& path, Vec pos) {
     return interpolate(path, station);
 }
 
+bool Parking::occupied(const Frame& f) const {
+    // Only an approaching car may switch bays. A transient crossing still
+    // goes through the swept-path stop check, never a moving route switch.
+    if (phase_ != Phase::Approach || !bay_)
+        return false;
+    const auto dwell = std::find_if(legs_.rbegin(), legs_.rend(),
+                                    [](const Leg& leg) { return leg.phase == Phase::Enter; });
+    if (dwell == legs_.rend())
+        return true;
+    const auto body = footprint(dwell->path.back().pose, config_);
+    return std::any_of(f.objects.begin(), f.objects.end(), [&](const Object& o) {
+        return (o.kind == Kind::Static || o.kind == Kind::Car) && norm(o.vel) < 0.1 &&
+               norm(o.acc) < 0.1 && overlaps(body, o, 0., planMargin);
+    });
+}
+
 bool Parking::parked(const Ego& e) const {
     return bay_ && std::abs(e.speed) < stopSpeed && std::abs(wrap(e.yaw - bay_->yaw)) < 0.08 &&
-           inside(footprint(e, config_), *bay_, 0.04);
+           inside(footprint(e, config_), *bay_, 0.04) &&
+           (config_.parkShiftBudget == 2 ||
+            norm(footprint(e, config_).center - bay_->center) < 0.04);
 }
 
 bool Parking::clear(const Frame& f, const Path& path, double s, double speed) const {
@@ -310,6 +375,8 @@ Command Parking::step(const Frame& f) {
     Command out;
     out.gear = gear_;
     out.steer = steer_;
+    const double previous = lastAccel_;
+    lastAccel_ = 0; // No stale traction after a shift, interruption or emergency stop.
     out.brake = 1;
     if (done() || failed()) {
         out.hazards = failed();
@@ -330,6 +397,23 @@ Command Parking::step(const Frame& f) {
         heldSince_ = stoppedSince_ = searchStart_ = inf;
         return out;
     }
+    if (occupied(f)) {
+        out.hazards = true;
+        moving_ = false;
+        if (std::abs(f.ego.speed) >= stopSpeed) {
+            stoppedSince_ = inf;
+            return out;
+        }
+        stoppedSince_ = std::min(stoppedSince_, f.time);
+        if (f.time - stoppedSince_ < settle)
+            return out;
+        legs_.clear();
+        current_ = 0;
+        bay_.reset();
+        phase_ = Phase::Search;
+        stoppedSince_ = searchStart_ = inf;
+        return out;
+    }
     if (phase_ == Phase::Search && !plan(f)) {
         searchStart_ = std::min(searchStart_, f.time);
         if (f.time - searchStart_ >= config_.parkSearchWindow)
@@ -337,6 +421,7 @@ Command Parking::step(const Frame& f) {
         out.hazards = true;
         return out;
     }
+    searchStart_ = inf;
     if (phase_ == Phase::Hold) {
         if (!parked(f.ego)) {
             heldSince_ = inf;
@@ -399,10 +484,14 @@ Command Parking::step(const Frame& f) {
         moving_ = true;
         return out; // keep brake applied through the shift
     }
-    if (remaining <= stopDistance) {
+    const bool centred = c.parkShiftBudget == 4;
+    if (remaining <= (centred ? 0.003 : stopDistance)) {
         if (speed >= stopSpeed)
             return out;
         if (norm(f.ego.pos - leg.path.back().pose.pos) > 0.09 || std::abs(heading) > 0.04) {
+            // The path has ended. Never shift or wait forever for a stopped
+            // vehicle to correct its pose without a new plan.
+            phase_ = Phase::Infeasible;
             out.hazards = true;
             return out;
         }
@@ -411,8 +500,13 @@ Command Parking::step(const Frame& f) {
         if (++current_ == legs_.size()) {
             phase_ = Phase::Done;
         } else if (leg.phase == Phase::Enter && legs_[current_].phase == Phase::Depart) {
+            if (!parked(f.ego)) {
+                phase_ = Phase::Infeasible;
+                out.hazards = true;
+                return out;
+            }
             phase_ = Phase::Hold;
-            heldSince_ = parked(f.ego) ? f.time : inf;
+            heldSince_ = f.time;
         } else {
             phase_ = legs_[current_].phase;
         }
@@ -423,8 +517,23 @@ Command Parking::step(const Frame& f) {
         out.right = (leg.phase == Phase::Depart) != onRight;
         out.left = !out.right;
     }
-    const double target = std::min({cap, std::sqrt(1.4 * remaining), 1.8 * remaining});
-    const double a = std::clamp(4 * (target - speed), -c.maxBrake, std::min(c.maxAccel, 1.2));
+    double a;
+    if (centred) {
+        // Blend cruising into a low-speed approach. Along a leg dx/dt is
+        // -speed, so v_ref = cap*tanh(k*x/cap) has an analytic derivative.
+        // Feed that derivative forward before the speed feedback term.
+        constexpr double kEnd = 2.; // 1/s
+        const double fraction = std::tanh(kEnd * remaining / cap);
+        const double feedForward = -speed * kEnd * (1 - fraction * fraction);
+        const double demand = feedForward + 4 * (cap * fraction - speed);
+        const double change = 4. * dt; // nominal 4 m/s^3, only on a clear path
+        a = std::clamp(demand, previous - change, previous + change);
+    } else {
+        const double target = std::min({cap, std::sqrt(1.4 * remaining), 1.8 * remaining});
+        a = 4 * (target - speed);
+    }
+    a = std::clamp(a, -c.maxBrake, std::min(c.maxAccel, 1.2));
+    lastAccel_ = a;
     out.throttle = std::max(0., a / c.maxAccel);
     out.brake = std::max(0., -a / c.maxBrake);
     return out;

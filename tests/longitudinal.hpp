@@ -173,6 +173,10 @@ void incidents(int id, int var, const char* log) {
         minSpeed = std::min(minSpeed, w.f.ego.speed);
     }
     std::cout << " first_brake=" << tConflict;
+    if (id == 39) {
+        check(w.minGap >= 0.48 && w.aebAt <= 1.2 + 1e-6, "lost oncoming clearance or brake onset");
+        check(w.accelPeak >= 7.99 && w.maxJerk <= 64.01, "oncoming pressure profile");
+    }
     if (id == 40)
         check(w.minGap >= 3, "lost margin near obscured cyclist");
     check(tConflict < 5 && (minSpeed < 7.8 || (id == 39 && w.peak > 2 && w.firstRight < 3)) &&

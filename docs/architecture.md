@@ -1,48 +1,93 @@
-# 驾驶闭环与算法
+# How the driver chooses one command per frame
 
-## 接口和时序
+[Driver::step](../src/driver.cpp) accepts a [Frame](../include/adas/types.hpp) and returns one `Command` with steering, pedals, gear and lights. Road driving combines a local path with speed constraints and emergency checks. Only an explicit parking mission can select reverse. Both entry points share the vehicle dimensions and actuator limits in [Config](../config/default.conf).
 
-算法接收 [Frame](../include/adas/types.hpp)，输出一个 Command。核心库不包含 SimOne 头文件，只有 [simone.cpp](../src/simone.cpp)、[地图适配](../src/simone_map.cpp)及结构体转换需要 SDK。默认控制器使用虚拟相机车道线与目标、毫米波雷达检测、IMU 偏航角速度及车速。地图提供导航点、车道拓扑、标志与停止线，信号接口提供灯态。两种泊车共用一个显式泊车任务入口。
+The C++ core has no SimOne dependency. The [optional session](../src/simone.cpp), [map adapter](../src/simone_map.cpp) and [field conversions](../include/adas/simone_conversion.hpp) supply SDK data. In offline tests, the [vehicle model](../tests/world.hpp) integrates the commanded pedals and wheel angle to generate the next pose. The scenario cannot directly set a control output. The [historical LKA replay](baseline.md) is a separate experiment.
 
-1. 以主车时间戳换算仿真秒。检查定位、地图、传感器状态和时间单调性。首次使用 50 ms 控制周期，之后按实测时间差。时间倒退、重复或间隔超过 0.5 s 时制动。用例切换通过新进程或 `Driver::reset()` 清理状态，随后重新设置路线。
-2. [Sensing](sensing.md) 将观测转换至后轴坐标系，校正不同曝光时刻的位姿和目标运动。相机边界采用稳健二次拟合，IMU 和车速在相邻观测间推演。相机短时缺帧可推演 0.30 s，随后依赖有效地图参考。两路障碍源同时无效时制动。
-3. [Route](../src/route.cpp) 去重相邻点，按折线弧长建立累积里程。位置投影返回里程 s、向左为正的偏移 d 和道路切向角。主车以过去位置为中心局部匹配，减少折返路段跳段。路线首尾沿切线外推，避免把后车投到起点。单航点由适配器查询中心线，多航点需成功生成完整路线。替换失败保留旧路径。
-4. [Traffic](../src/traffic.cpp) 以主车后轴为纵向原点，区分沿路行驶、切入和横穿。行为模块决定是否等待、打灯、横移、撤回或回归。速度、转向和制动统一进入 [Driver](../src/driver.cpp) 仲裁。普通驾驶禁止倒挡，显式泊车单独检查低速倒车空间和换挡条件。
-5. 运行帧只调用一次 SetDrive。灯光与评测单独写入。离线测试将同一命令交给车辆模型，下一帧重新计算相机和雷达观测，测试工况不会直接控制主车踏板或转角。
+## From a measurement to a road reference
 
-## 车道保持
+1. **Check time and health.** The first road update uses 50 ms for calculations that require a time step. Steering has a smaller startup allowance. Subsequent intervals must be positive and at most 0.5 s. Invalid pose, map or object data trigger braking and clear the sensing and feedback history. During road driving the hold retains the last steering angle. Reset the driver and load a new route between independent cases.
+2. **Align observations.** With a sensor packet, [Sensing](sensing.md) reconstructs the capture pose, advances objects to the current time and fits lane boundaries. The lane estimate can propagate for up to 0.30 s without a new exposure. If it expires, a valid map can still guide the car. Losing both detection streams triggers braking.
+3. **Project onto the route.** [Route](../src/route.cpp) removes adjacent duplicates and accumulates arc length. A projection gives station `s`, left-positive displacement `d` and tangent heading. The first projection searches the route. Subsequent searches focus on 6 m behind to 30 m ahead of the previous station. Extending the end tangents keeps rear traffic from collapsing onto the start point. A rejected replacement preserves the stored route. The adapter withholds normal driving after a failed mission refresh.
+4. **Evaluate traffic.** [Traffic](../src/traffic.cpp) projects each object's velocity and oriented box onto its local tangent. The [maneuver planner](../src/maneuver.cpp) chooses a corridor. The driver then checks that corridor, limits speed, computes steering and arbitrates braking. The SDK session sends one `SetDrive` request per running frame. Lighting and evaluation use separate calls.
 
-误差定义为后轴相对期望轨迹的左向偏差 e，以及主车相对轨迹切线的航向误差 ψ。相机估计必须与地图的横向和航向差分别小于 0.65 m、0.18 rad。连续有效时以 0.6 s 时间常数估计相机与地图偏差的慢变分量，并扣除该分量的 65%。该策略假设两源误差不是完全相关的，持续地图偏置也会传入结果。局部换道期间使用平移后的路线，否则相机可能把切换车道误当成偏航。
+## Steering and lane keeping
+
+Let `e` be the rear axle's signed error to the desired path and `ψ` its yaw relative to the tangent. During a lane change or evasive offset the shifted reference defines both errors. For ordinary tracking the driver can use the lane estimate if lateral and heading disagreement stay below 0.65 m and 0.18 rad. While that estimate remains active, the controller tracks the slowly varying difference with a 0.6 s time constant and removes 65% of the estimated lateral bias. A persistent map error can therefore influence the result.
 
 ```text
-q       = clamp(8.33 / max(v, 2), 0.45, 1.15)
-delta   = atan(L * k) - q * (K_heading * psi + q * (Kp * e + Kd * de_filtered) + Ki * integral)
+q = clamp(8.33 / max(v, 2), 0.45, 1.15)
+δ = atan(L × κ) − q × [Kh × ψ + q × (Kp × e + Kd × filtered_rate) + Ki × proposed_integral]
 ```
 
-- 默认轴距 L 为 2.7 m。k 为路线预瞄曲率。相机曲率和地图曲率差小于 0.02 m⁻¹ 时，采用 20% 相机和 80% 地图的组合。局部横移时按轨迹采样求曲率。
-- 比例项纠正横向偏差，航向反馈抑制方向摆动。误差差分限制在 ±4 m/s，再用 0.12 s 一阶滤波。切换参考源时跳过当帧差分。积分限幅 ±1.2 m·s，转向饱和时只允许有助于解除饱和的累计，低速和换道时清零。
-- 默认 Kp、Ki、Kd 为 0.17、0.012、0.065，航向增益 1.25。前轮角限幅 ±0.55 rad，变化率不超过 0.75 rad/s。增益和单位见[配置](../config/default.conf)，选值依据见[扰动与网格复核](tuning.md)。转向百分比需要按实车模标定。
+- The wheelbase `L` is 2.7 m. Road curvature comes from the previewed route. When curvature estimates agree within 0.02 m⁻¹, the driver blends 80% map with 20% camera curvature. During a shift, it samples the local path to estimate curvature.
+- The derivative input is limited to ±4 m/s and filtered with a 0.12 s time constant. A reference change supplies zero raw derivative on that step. The candidate integral is limited to ±1.2 m·s. The driver clears accumulated error during a shift and below 0.15 m/s. At steering saturation it stores a new integral only when the error helps unwind saturation.
+- Default gains are `Kp = 0.17`, `Ki = 0.012`, `Kd = 0.065` and `Kh = 1.25`. An observed oncoming intrusion can raise proportional gain by up to 50% while the front corner has room to move within the chosen corridor. See the [gain sweep](tuning.md).
+- Front-wheel angle is limited to ±0.55 rad and its rate to ±0.75 rad/s. At the first road projection after initialization or a route replacement, steering travel uses at most **5 ms**. From zero this permits **0.00375 rad**. The next samples use the measured interval. The [SDK conversion](simone.md) still needs vehicle-specific calibration.
 
-## 障碍物、纵向控制与交通规则
+## Longitudinal control and braking priority
 
-沿道路切向投影目标速度 u。目标在道路方向的投影半长由包围盒与道路夹角计算。前方净距 g 取投影里程差减去主车前悬至后轴距离及目标投影半长。先筛正向、当前或即将进入行驶带的目标，再取净距最小者。倒序输入、邻道并行和近后远前组合均有独立断言。
+For an object ahead, the projected bumper gap `g` is its relative station minus its projected half-length and the rear-axle-to-front-bumper distance. A forward object must occupy or be entering the relevant corridor. The driver also checks lateral overlap at predicted bumper contact so that a fast cut-through between forecast samples can trigger braking. Among eligible targets the smaller gap wins, with slower longitudinal speed breaking ties.
 
-| 功能 | 决策依据 |
-|---|---|
-| ACC | 移动前车的目标净距为 11.3 m + 1.9 s × u，跟随速度为 max(0, u + 0.46 × (g − 目标净距))，再取制动距离约束、道路速度与路线终点约束的最小值。常规跟车以 0.5 s 调节速度偏差，净加速度变化率按 4 m/s³ 规划。道路速度上界、独立制动距离、压线遮挡、行人冲突和紧急制动优先。坡度补偿项为 9.81 sin(坡角)。出现短暂目标空窗时抑制加速 |
-| 停走 | 对近距、速度相近的移动前车累积稳定跟车时间，超过 4 s 后采用队列停车净距。目标不连续、距离或速度突变时重置。排队制停按剩余距离估算减速度，预留 0.25 m 余量，临近静止才施加保持制动，减少爬行。单独静止障碍按 0.8 m 停车，车身冲突可提前接管。该可观测状态启发式仍可能在密集车流中混淆相似目标 |
-| AEB | g ≤ 0 时 TTC 为 0。闭合速度 v − u ≤ 0.0001 m/s 时 TTC 为无穷，其余取 g/(v − u)。结合 1.15 s 门限、相对制动距离、重叠及横穿风险，触发后制动为 1、油门为 0。风险消失后至少保持 0.45 s，后续每帧重新判定 |
-| 红灯、限速与弯道 | 以车头距离为基准规划停车包络，停止线留 0.24 m。正常减速度设为 2.5 m/s²，根据剩余距离、控制周期、目标终速计算速度上界。当前限速留 0.05 m/s，降速标志另预留 1 m 和 0.12 m/s。弯道速度受 sqrt(2.6 / 绝对曲率) 限制，最多前视 85 m |
-| 路口冲突 | 分别计算每个横向运动目标进入和离开行驶带的时间，再检验纵向可达区间。即使车速已下降，路口占用仍维持让行。横道有弱势交通参与者、出口拥堵时绿灯也等待。灯态冲突按未知处理，未知或红灯缺失有效停止线时保护制动 |
+### Speed constraints and normal following
 
-## 局部路径、动态避让和连续驾驶
+The plan combines cruise speed, posted and upcoming limits, curvature, route end, signals, traffic and remaining braking distance. A speed envelope reserves one control interval before the next update. The nominal service deceleration is 2.5 m/s². The current speed limit has a 0.05 m/s margin. An upcoming reduction reserves 1 m and 0.12 m/s. Curvature limits speed to `sqrt(2.6 / |κ|)` over a preview of up to 85 m.
 
-[换道规划](../src/maneuver.cpp) 检查相邻车道、标线、相对方向与目标占用。默认每 0.2 s 采样预测未来约 3.5 s 的前后车间距，沿道路加速度限制在 −6 到 5 m/s²。常规换道提前打灯 1 s。局部路径为起终横移量之间的五次插值，归一化前进距离 z 的权重为 `10z³ − 15z⁴ + 6z⁵`。参考路径仍包含原始剩余航点。短距离绕开静态物体时按 0.15 m 步长复核带航向的车身矩形。目标不安全时先评估原车道能否撤回，横移过半也会重新检查。
+For lead speed `u`, clipped to zero when negative, the moving-lead feedback is
 
-横移完成需要达到路径末段、横向误差小于 0.22 m、航向偏差小于 0.055 rad、路线仍可续行且连续稳定 0.35 s。临时绕障后等待回归空间，拓扑合流后保留目标车道，并区分后续不同的车道终点。对向目标侵入时检查可用侧向空间，必要时在本车道可用范围内偏移并紧急制动。该策略主要面向单次相邻车道迁移，不能保证复杂多车道拓扑中的全局最优路径。
+```text
+desired_gap   = 11.3 m + 1.9 s × u
+follow_speed  = max(0, u + 0.46 × (g − desired_gap))
+target_speed  = min(speed_envelope, follow_speed)
+```
 
-连续行驶按里程记录进度，每推进 0.5 m 更新一次进度时钟。遥测记录停车原因、停滞秒数、制动和目标速度。道路清空自动恢复，等待不会解除 AEB。远端红灯保留速度约束，只有进入换道所需距离才禁止新机动。终点按有效路线剩余里程与低速联合判定。不能通过时维持停车，尚无任意路网封闭情况下的全局改道能力。泊车几何及换挡另见[APA 文档](parking.md)。
+Ordinary ACC approaches the speed request over 0.5 s. It limits the change in net acceleration to 4 m/s³, then enforces the independent speed ceiling. A straddling lead that may obscure cross traffic, an active or signaled lane change, a stop-line request or a crossing conflict bypasses this smoothing. Pedal conversion compensates for grade using `9.81 × sin(grade)`.
 
-## 适用范围
+After more than 4 s of qualifying close following, a car can enter queue behavior. Discontinuities in target timing, gap or speed reset the accumulated following time. A stopped queue uses an 11.3 m target with a 0.25 m braking allowance. An isolated stationary obstacle uses 0.8 m. These are different stopping tasks. The queue detector uses continuity of motion and can confuse similar cars in dense traffic.
 
-车辆模型以 SI 单位、平面后轴运动学为基础。配置中的阈值用于确定性闭环和赛题条件复核。投影对急转、分层道路和重叠路线有局限。缺少真实场景包、道路标定及执行器特性时，离线余量无法代表平台安全裕度。本项目只用于仿真研究。
+If the lead disappears, the speed request cannot exceed current speed for the first 0.35 s. For a recently lost moving lead, the driver marks the return to cruise during the first 1.25 s outside a maneuver. Positive acceleration then rises at up to 4 m/s³ and tapers near the target. The same restart logic applies after emergency braking. This upper bound on acceleration never delays a stronger braking request.
+
+### Close passes, actual intrusions and immediate threats
+
+A close pass between two oncoming vehicles can develop into an intrusion. The controller distinguishes three situations.
+
+| Observation | Decision |
+| --- | --- |
+| Two oncoming cars may pass very close to each other | Outside an active shift, `Traffic::opposingRisk` checks the nearest exposed car on each side and a faster car passing it farther out. It evaluates projected lateral overlap and both vehicles' tails. A legal escape lane must remain available at both current and possible resumed speed. With no such escape the driver can remove throttle and brake toward 2 m/s under the default calibration. A one-sided exposure may shift the reference halfway into a clear strip within the lane. A blocked strip or threats on both sides suppress that bias. |
+| An oncoming target is entering the driving corridor | The planner checks for a permitted, unoccupied escape lane. If unavailable, it holds an in-lane avoidance request and brakes. For a tracked oncoming car with sufficient stopping reserve, the emergency branch may build pressure progressively. This requires a grade magnitude below 0.02 rad, an interval of 5–100 ms, no line stop or yield, and room for braking, response delay, one sample of travel and the gap margin. |
+| A footprint conflict, critical closing target or imminent crossing appears | Request zero throttle and full braking immediately. A second urgent obstacle overrides a pressure ramp regardless of detection order. Losing the critical detection on the next sample cannot release the full-brake hold. Invalid input also produces a braking command. |
+
+For a positive gap, time to collision is `g / (v − u_signed)` only when closing speed exceeds 0.0001 m/s. Otherwise it is infinite. A nonpositive gap gives zero. The emergency check combines overlap, a 1.15 s threshold, closing speed and braking distance. The time threshold alone does not determine the command. Emergency and full-brake holds have separate timers, each renewed for 0.45 s when its condition applies. A stationary hazard still overlapping the path within 5 m can renew the hold even after the car stops.
+
+The opposing-pass response can strengthen ordinary braking but never weaken it. Progressive pressure uses a nominal 64 m/s³ ramp in the simulated actuator. Immediate hazards, transitions and other constraints can exceed that value. Neither 4 nor 64 m/s³ is a global jerk guarantee.
+
+## Intersections, lane changes and parking
+
+**Crossings.** Intersect each target's lateral occupancy interval with its longitudinal reachability over a 6 s horizon. Occupancy stays relevant even after braking changes the ego arrival time. An occupied crossing or blocked exit can require waiting on green. The desired bumper gap at a stop line is 0.24 m. Red or unresolved lights without a usable line trigger braking. A distant red light constrains speed while allowing an earlier maneuver when enough room remains.
+
+**Lane changes.** Project traffic every 0.2 s through the nominal 3.5 s maneuver plus a short buffer, limiting longitudinal acceleration estimates to −6 through +5 m/s². An ordinary change requires permission, a usable gap and 1 s of signaling. Overlay the quintic displacement `10z³ − 15z⁴ + 6z⁵` on the original route, where `z` is normalized distance through the transition. For nearby static obstacles, sweep the oriented vehicle rectangle in 0.15 m steps. Recheck the destination as the car moves. After the early portion of the shift, returning also requires permission and a clear original lane.
+
+A shift settles near its endpoint with less than 0.22 m lateral error, less than 0.055 rad heading error, remaining route and 0.35 s of stability. A temporary pass permits a return once clear. A requested merge retains the new lane. Progress time resets after more than 0.5 m of advance. Waiting cannot override emergency braking, and there is no general network rerouter for a blocked road.
+
+**Parking.** The [parking planner](../src/parking.cpp) runs only when a parking exit is supplied. The default budget permits two changes of direction, drive → reverse → drive. [Centered parking](../config/centred.conf) allows up to four. When needed, a parallel maneuver adds a forward alignment before the dwell and a short reverse segment before departure. A direct path can still use only two changes. Both profiles use the same vehicle dimensions and collision margins. The centered profile also tapers the target speed with remaining distance, adds feedforward from the slope of that speed profile and limits nominal acceleration changes to 4 m/s³ on a clear path. A failed clearance check requests braking immediately.
+
+Before shifting, the vehicle must settle below 0.01 m/s for at least 0.2 s with steering aligned. The brake remains applied across the shift. The stationary dwell lasts at least 10.2 s. An occupied target can trigger reselection after stopping on approach. The parking controller rejects update gaps above 0.25 s and restarts its dwell timer after an interruption. Eight seconds of valid observations without a feasible bay end the default search in a braked failure state. See the [parking tests and clearance measurements](parking.md) for differences between the two budgets.
+
+## Checks to reproduce
+
+After the [offline build](../README.md), run the focused tests.
+
+```sh
+ctest --test-dir build -C Release -R "^(sensing|hazard_regression|scenario_14|scenario_25|scenario_39|parking_centred)$" -V
+```
+
+[Hazard regressions](../tests/hazards.cpp) exercise both sides, reverse the detection order, block potential escape strips, add an urgent second target and remove a moving lead at 50 and 80 ms intervals. These examples from the Release [scenario runs](offline-results.md) use the first variant at 50 ms.
+
+| Case | Observation |
+| --- | --- |
+| 14, steady following | Minimum reported lead gap 21.8437 m. Peak discrete longitudinal jerk 4.0000 m/s³. |
+| 25, stop and restart | Minimum lead gap 11.5303 m. One stop. Peak jerk 4.2779 m/s³. |
+| 39, opposing traffic | Braking began at 0 s. Emergency mode began at 1.2000 s. Minimum body clearance 1.9467 m, peak jerk 64.0000 m/s³, zero contacts and zero edge exits. |
+| 40, traffic straddling the lane | Braking began at 0 s without entering emergency mode. Peak jerk reached 122.5000 m/s³. |
+
+The road fixture computes jerk from successive realized longitudinal accelerations, including the stop at zero speed. Its planar geometry, sampled clearances and simplified actuators limit what these runs demonstrate. Tight turns, stacked roads and overlapping route segments still require validation against the actual platform and map.

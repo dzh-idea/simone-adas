@@ -90,8 +90,11 @@ void Maneuver::plan(const Frame& f, const Traffic& traffic, const Config& c, Pro
     if (f.time > dodgeUntil)
         dodge = 0;
     for (const auto& target : traffic.tracks) {
+        // Effective TTC can grow as the ego brakes. An ongoing intrusion
+        // must not release the hold just because the ego is now stationary.
+        const double horizon = f.time <= dodgeUntil ? c.horizon : std::max(3., c.mergeTime);
         if (target.longitudinal >= -2 || target.s <= 0 || !target.entering(lane, c) ||
-            ttc(target.gap(c), v - target.longitudinal) > 3)
+            ttc(target.gap(c), v - target.longitudinal) > horizon)
             continue;
         int escape = target.d > lane ? -1 : 1;
         if (dodge == 0 && !away && !conflict && legal(escape) && free(escape * r.laneWidth) &&

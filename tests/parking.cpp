@@ -1,4 +1,5 @@
 #include "adas/parking.hpp"
+#include "validation.hpp"
 #include "adas/driver.hpp"
 
 #include <algorithm>
@@ -155,7 +156,7 @@ Frame sensorInput(Frame f) {
     return f;
 }
 
-void run(Lot lot, double dt, bool interrupt, bool checkCentering = false) {
+void run(Lot lot, double dt, bool interrupt, bool checkCentering = false, bool precision = false) {
     using Phase = Parking::Phase;
     auto& f = lot.f;
     const auto& c = lot.config;
@@ -164,12 +165,13 @@ void run(Lot lot, double dt, bool interrupt, bool checkCentering = false) {
     Driver integrated(c);
     Gear gear = Gear::Drive;
     double lastSteer = 0;
+    double lastSpeed = f.ego.speed, lastAx = 0, peakAx = 0, peakJerk = 0;
     double minGap = inf, minEdge = inf, reverse = 0;
     double hold = 0, startHold = inf, startBlock = inf, parkedError = inf;
     bool brakeCheck = false, dropout = false, predicted = false, gpsLoss = false;
     double frontToLine = inf;
     int shifts = 0;
-    double bayOffset = inf;
+    double bayOffset = inf, parkedX = inf, parkedY = inf;
     for (; f.time <= 300 && !driver.done(); f.time += dt) {
         const auto phase = driver.phase();
         if (interrupt && phase == Phase::Enter && gear == Gear::Drive)
@@ -264,9 +266,17 @@ void run(Lot lot, double dt, bool interrupt, bool checkCentering = false) {
                 startHold = std::min(startHold, f.time);
                 parkedError = std::abs(wrap(f.ego.yaw - bay.yaw));
                 bayOffset = norm(center - bay.center);
+                parkedX = dot(center - bay.center, unit(bay.yaw));
+                parkedY = dot(center - bay.center, left(unit(bay.yaw)));
                 check(std::abs(f.ego.speed) < 0.01 && parkedError < 0.04, "not aligned");
             }
         }
+        const double ax = (f.ego.speed - lastSpeed) / dt;
+        peakAx = std::max(peakAx, std::abs(ax));
+        if (f.time > 0)
+            peakJerk = std::max(peakJerk, std::abs(ax - lastAx) / dt);
+        lastAx = ax;
+        lastSpeed = f.ego.speed;
         if (block || crossing)
             f.objects.pop_back();
     }
@@ -277,11 +287,23 @@ void run(Lot lot, double dt, bool interrupt, bool checkCentering = false) {
               << " min_gap_m=" << minGap << " min_edge_m=" << minEdge
               << " bay_yaw_error_rad=" << parkedError << " final_error_m=" << error
               << " bay_center_error_m=" << bayOffset << " exit_yaw_rad=" << exitYaw
+              << " bay_long_m=" << parkedX << " bay_lat_m=" << parkedY
+              << " ax=" << peakAx << " peak_jerk=" << peakJerk
               << " contact=" << (minGap <= 0) << " line_gap_m=" << frontToLine << " sensors=" << !interrupt
               << " obstacle_hold=" << brakeCheck << " predicted=" << predicted << " dropout=" << dropout
               << " gps_loss=" << gpsLoss << " phase=" << static_cast<int>(driver.phase()) << '\n';
     check(exitYaw < 0.04, "exit heading");
-    check(driver.done() && f.time <= 300 && shifts == 2 && reverse > 3, "incomplete maneuver");
+    check(driver.done() && f.time <= 300 && reverse > 3, "incomplete maneuver");
+    if (precision) {
+        check(bayOffset < 0.04 && parkedError < 0.012, "missed centred pose");
+        check(shifts == 2 || shifts == 4, "unexpected number of shifts");
+        if (!interrupt) {
+            check(peakAx < 2.5 && peakJerk < 25., "abrupt braking on an unobstructed leg");
+            check(error < 0.01, "centred-mode exit error");
+        }
+    } else {
+        check(shifts == 2, "single reverse entry must keep its two shifts");
+    }
     check(driver.selected() && norm(driver.selected()->center - bay.center) < 0.001, "wrong bay");
     // An unconstrained stopping pose can pass the body-inside-bay check while
     // ending unnecessarily far back. Test both objectives together.
@@ -301,10 +323,114 @@ void run(Lot lot, double dt, bool interrupt, bool checkCentering = false) {
     check(integrated.step(f).gear == Gear::Drive && !integrated.telemetry().done,
           "parking state leaked into next case");
 }
+// Same 8 primary cases and 42 variations as the two-shift tests. Every
+// variant is scored separately, including the original interrupted run.
+void precisionCases(Config config) {
+    auto exercise = [&](Lot lot, double dt, bool inject) {
+        lot.config = config;
+        std::cout << "length_m=" << lot.goal.length << " width_m=" << lot.goal.width << ' ';
+        const bool medium = lot.goal.length >= 6.3 && lot.goal.length <= 6.4;
+        run(lot, dt, inject, medium, true);
+    };
+    for (bool parallel : {false, true}) {
+        exercise(Lot(parallel, 0, false, parallel ? 6.5 : 2.7), 0.05, false);
+        exercise(Lot(parallel, 2.83, true, parallel ? 6.3 : 2.6), 0.02, true);
+        exercise(Lot(parallel, -1.3, false, parallel ? 6.8 : 2.8), 0.08, false);
+        exercise(Lot(parallel, 0, false, parallel ? 5.8 : 2.4, true), 0.05, false);
+    }
+    for (double pitch : {5.8, 6.0, 6.2, 6.3, 6.4, 6.5, 6.8})
+        for (bool mirror : {false, true})
+            for (double dt : {0.02, 0.05, 0.08})
+                exercise(Lot(true, mirror ? -1.10 : 0.61, mirror, pitch, pitch < 6.), dt, false);
+}
+
+// The slot ahead becomes occupied during the approach. A new slot can only
+// be selected after the vehicle has stopped. No path to the old slot is safe.
+void reselect() {
+    Lot lot(true, 0, false, 6.5);
+    auto& f = lot.f;
+    Parking driver;
+    const double dt = 0.05;
+    const auto next = lot.goal.center + lot.axis * 13;
+    f.bays.push_back({next, 0, 6.5, 2.5});
+    bool seen = false, brake = false;
+    for (int frame = 0; frame < 200; ++frame) {
+        if (frame == 40) {
+            check(f.ego.speed > 0.5 && driver.selected() &&
+                      norm(driver.selected()->center - lot.goal.center) < 0.01,
+                  "wrong original bay");
+            f.objects.push_back({lot.goal.center, {}, 0});
+        }
+        const auto u = driver.step(f);
+        if (frame >= 40 && !seen) {
+            if (driver.selected() && norm(driver.selected()->center - next) < 0.01) {
+                check(brake && std::abs(f.ego.speed) < 0.01, "retargeted in motion");
+                seen = true;
+            } else {
+                check(u.brake == 1 && u.throttle == 0 && u.hazards, "kept driving to blocked bay");
+                brake = true;
+            }
+        }
+        if (seen && u.throttle > 0)
+            return;
+        integrate(f.ego, u, dt, lot.config);
+        f.time += dt;
+    }
+    check(false, "failed to approach the next free space");
+}
+int independentLots(const Config& config) {
+    int failed = 0;
+    for (const auto& q : holdout::lots) {
+        std::cout << "trial=" << q.id << " parallel=" << q.parallel << " pitch=" << q.pitch << ' ';
+        try {
+            Lot lot(q.parallel, q.rotation, q.mirror, q.pitch, q.compact);
+            lot.config = config;
+            lot.f.ego.pos = lot.base - lot.axis * 19 + lot.side * q.offset;
+            lot.f.ego.yaw = wrap(q.rotation + q.yaw);
+            run(lot, q.dt, false, false, config.parkShiftBudget == 4);
+            std::cout << "result=" << q.id << " pass=1\n";
+        } catch (const std::exception& e) {
+            ++failed;
+            std::cout << "\nresult=" << q.id << " pass=0 reason=" << e.what() << '\n';
+        }
+    }
+    return failed ? 1 : 0;
+}
+
+void overshoot() {
+    Lot lot(true, 0, false, 6.5);
+    Parking driver(lot.config);
+    auto& f = lot.f;
+    for (; f.time < 120; f.time += 0.05) {
+        if (driver.phase() == Parking::Phase::Finish && norm(f.ego.pos - f.parkingExit->pos) < 0.1) {
+            f.ego.pos = f.parkingExit->pos + lot.axis * 0.13;
+            f.ego.speed = 0;
+            const auto u = driver.step(f);
+            check(driver.failed() && u.brake == 1 && u.hazards && !u.throttle, "missed endpoint");
+            f.time += 0.05;
+            f.ego.pos = f.parkingExit->pos;
+            check(driver.step(f).hazards && driver.failed(), "unexpected rearm after overshoot");
+            return;
+        }
+        integrate(f.ego, driver.step(f), 0.05, lot.config);
+    }
+    check(false, "no exit available for fault test");
+}
 } // namespace
 
-int main(int argc, char** argv) {
+int application(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "holdout")
+            return independentLots(Config::load(argv[2]));
+        if (argc == 3 && std::string(argv[1]) == "precision") {
+            precisionCases(Config::load(argv[2]));
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "reselect") {
+            reselect();
+            overshoot();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "sweep") {
             for (double pitch : {5.8, 6.0, 6.2, 6.3, 6.4, 6.5, 6.8}) {
                 for (bool mirror : {false, true}) {
@@ -318,7 +444,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         check(argc == 2 && (std::string(argv[1]) == "07" || std::string(argv[1]) == "08"),
-              "usage: parking_tests 07|08|sweep");
+              "usage: parking_tests 07|08|sweep|reselect|(precision|holdout) CONFIG");
         const bool parallel = std::string(argv[1]) == "08";
         const Lot normal(parallel, 0, false, parallel ? 6.5 : 2.7);
         blocked(normal);

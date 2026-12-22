@@ -38,10 +38,13 @@ class Parking {
     Gear gear_ = Gear::Drive;
     double lastTime_ = -inf, steer_ = 0, stoppedSince_ = inf, heldSince_ = inf;
     double searchStart_ = inf;
+    double lastAccel_ = 0;
     bool moving_ = false;
 
     bool plan(const Frame& f);
     Path connect(Ego a, Ego b) const;
+    static Path reversed(const Path& path);
+    bool occupied(const Frame& f) const;
     static Path arc(Ego start, double k, double length);
     static Sample project(const Path& path, Vec pos);
     static Sample interpolate(const Path& path, double s);

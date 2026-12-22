@@ -1,60 +1,73 @@
-# 相机、雷达与惯性数据处理
+# From virtual sensors to steering and braking
 
-## 数据约定与调用链
+The controller receives lane boundary points, object-level camera and radar detections, yaw rate and speed. It fits a local lane, aligns observations to a common time and passes the resulting objects to the driver. The inputs are already structured. Image segmentation and radar point-cloud detection are outside this pipeline.
 
-[Driver](../src/driver.cpp) 在 `Frame.sensors` 有值时调用 [Sensing::update](../src/sensing.cpp)，得到车道横向偏差、航向偏差和曲率，并用融合目标更新控制帧。调用处使用帧的副本，外部传入的原始观测保持不变。若选择世界坐标目标输入，控制帧直接使用对应的物体列表与地图路线。
+[Driver::step](../src/driver.cpp) copies a frame containing `Frame.sensors` before calling [Sensing::update](../src/sensing.cpp). The caller keeps the original observations. The driver uses the resulting lane estimate and world-frame objects for that control step. In direct world-object mode, it uses the supplied list and the map reference instead. The [SimOne adapter](../src/simone.cpp) handles device IDs and source selection. Its [conversion functions](../include/adas/simone_conversion.hpp) handle mounting poses, axes and units.
 
-这里的相机输入是仿真传感器给出的车道边界点及对象级检测结果，雷达输入也是对象级数据。车道提取没有做像素级分割，雷达没有做点云检测。IMU 通道需要偏航角速度和车速。平台字段、传感器安装参数和授权数据源应按比赛 SDK 核对。原始检测与坐标标准化由 [SimOne 适配层](../src/simone.cpp) 处理。
+## Coordinate and time conventions
 
-| 数据 | 约定 |
+| Field | Meaning at the sensing interface |
 | --- | --- |
-| `Frame.time` | 当前仿真时间，秒。各源 age 为当前时间减采样时间 |
-| `Frame.ego` | 当前后轴中心世界位置、航向。传感器模式使用 `Sensors.speed` 作为有符号纵向车速 |
-| `leftLine / rightLine` | 相机观测时刻的后轴车体坐标，x 向前，y 向左，单位 m |
-| `camera / radar` | 检测中心在各自采样时刻的车体坐标。长宽为整个包围盒尺寸，航向为相对车身航向 |
-| `Object.vel` | 目标速度减主车平移速度，表达在采样时刻的车体轴上，单位 m/s。若原始观测包含旋转坐标系导数，需要先补偿旋转项 |
-| `Object.acc` | 目标绝对加速度在采样时刻的车体轴分量，单位 m/s² |
-| `yawRate` | 偏航角速度，逆时针为正，单位 rad/s |
+| `Frame.time` | Current simulation time in seconds. Age is current time minus capture time. |
+| `Frame.ego` | World position and yaw of the rear axle center. In sensor mode, `Sensors.speed` supplies signed longitudinal speed in m/s. |
+| `leftLine` and `rightLine` | Points in rear-axle axes at the lane exposure. X points forward and Y left, in meters. |
+| `camera` and `radar` | Object centers in body axes at their own capture times. Length and width describe the full box. Yaw is relative to the vehicle. |
+| `Object.vel` | Object velocity minus ego translation at capture, expressed in body axes, in m/s. If a device reports derivatives in rotating axes, compensate the rotation before using this convention. |
+| `Object.acc` | Absolute object acceleration resolved along the capture-time body axes, in m/s². |
+| `yawRate` | Yaw rate in rad/s, positive counterclockwise. |
 
-## 车道线与误差滤波
+Camera and radar ages must be between 0 and 150 ms. IMU age must be between 0 and 100 ms. A lane exposure can have its own `lineAge`. A synchronized fixture that omits it inherits `cameraAge`. A current camera packet cannot make a stale lane measurement fresh. A repeated exposure cannot correct the estimate a second time.
 
-1. 保留纵向 −4 至 20 m、横向绝对值小于 14 m 的有限点，按纵坐标 x 排序。最近测点应在前方 6 m 以内，纵向覆盖至少 3 m。两个点只能拟合直线。三个以上的点用最多九个分位样本构造三点二次曲线候选，按截断平方残差选种子，残差上限为 0.18 m。至少 60% 的点通过后对内点加权最小二乘拟合，近点权重更高。
-2. 对边界 `y = a + bx + cx²`，求后轴原点的最近垂足，方程为 `x + y y′ = 0`。沿边界左法向计算车相对边界的有向距离，再按左右边界分别加、减半车道宽得到中心偏差。航向偏差取 `−atan(y′)`。用平行曲线的曲率关系把边界曲率转换为中心线曲率。
-3. 双侧结果差异超过 0.8 m 或 0.15 rad 时拒绝本次车道更新。仅一侧有效时依赖地图提供的车道宽度，接受范围为 2 至 6 m。方向约定始终是车辆在中心线左侧为正，车头相对道路逆时针偏转为正。
-4. 以惯性数据传播横向和航向误差。设 e 为横向偏差、ψ 为航向偏差、κ 为曲率、v 为车速、ω 为偏航角速度，采用 `ė = v sin ψ` 和 `ψ̇ = ω − κ v cos ψ / (1 − κ e)`。每个积分子步不超过 20 ms。新观测按自身时间差补偿至当前时刻，并按时间常数 0.12 s 的互补滤波修正预测。相同曝光时间的重复帧只更新一次。横向差超过 1.6 m 时重新初始化估计。
-5. 无新边界观测时最多预测 0.30 s，此后返回无效车道估计。主控制器在非换道状态检查与地图参考的偏差一致性，横向差小于 0.65 m 且航向差小于 0.18 rad 时将该估计交给 PID，其他情况使用地图及局部规划参考。日志中 `camera_lane` 表示控制器采用了相机估计，可包含短时惯性推演。`control_error_m` 与 `control_heading_rad` 记录控制器实际使用的偏差。
+## Recovering lane geometry
 
-## 目标匹配与失效处理
+1. **Filter points.** Keep finite coordinates with X between −4 and 20 m and absolute Y below 14 m. Sort by X, breaking ties by Y. The nearest longitudinal sample must be no farther forward than 6 m, and the points must span at least 3 m. Two points define a straight line.
+2. **Fit a boundary.** For three or more points, take up to nine evenly spaced samples from the ordered list. Form quadratic candidates from triples with sufficient separation. Minimize the sum of squared residuals capped at (0.18 m)² per point. At least 60% of observations must lie within 0.18 m of the seed. Recheck longitudinal coverage, then refit by least squares with weight `1 / (1 + (x / 10)²)`. Reject singular fits.
+3. **Project to the rear axle.** For `y = a + bx + cx²`, solve `x + y y′ = 0` for the nearest point using five Newton steps. Take the signed distance along the left normal and add the signed boundary offset, positive half-width on the left and negative half-width on the right. Heading error is `−atan(y′)`. Convert boundary curvature `k` to centerline curvature using `k / (1 + offset × k)`.
+4. **Check consistency.** The map lane width must be 2–6 m. One valid boundary can supply an estimate using this width. With both boundaries, reject an update when their implied center offsets differ by more than 0.8 m or headings by more than 0.15 rad. Otherwise average the two estimates. Positive lateral error means the vehicle lies left of the reference.
 
-相机和雷达的时间差各自允许 0 至 0.15 s，惯性通道允许 0 至 0.10 s。以恒定转速和纵向速度反推采样时的主车位置与航向，再恢复目标世界位置、绝对速度和方向。用目标的加速度外推到当前控制时刻。由此可以对齐两个不同时刻的目标。超过时限的检测不会继续参与匹配。
+## Predicting through a missed exposure
 
-按同类、中心间距小于 1.5 m、速度差小于 4 m/s 建立候选对，侧向位置和速度差另限制在 0.65 m、1.5 m/s 以内，避免把突然切入的目标与旁边的车合并。按位置差加 0.18 s 乘速度差由小到大做一对一贪心分配。雷达在纵向位置和速度上的权重分别为 75%、80%，相机在横向位置上的权重为 75%。长宽取两源中的较大值。未配对目标直接保留，不做跨帧平滑或等待连续命中。这里的门限和权重是仿真调试参数，尚无比赛传感器标定数据。
+Let `e` be lateral error, `ψ` heading error, `κ` curvature, `v` longitudinal speed and `ω` yaw rate. Between observations the predictor uses
 
-一个目标源无效时保留另一有效源。有效空列表表示该源没有检测，两个目标源均过期或失效、惯性数据失效、控制时间不递增等情况进入制动保护。真实可见范围取决于传感器布置，单个前向相机或雷达无法保证车侧和车后覆盖，使用倒车或换道功能前需要核对这些区域的观测。误分类可能造成重复目标，贪心分配也无法为拥挤区域提供跨帧身份跟踪。
-
-## 复测
-
-完成工程构建后运行以下命令。
-
-```sh
-ctest --test-dir build -C Release -R "^sensing$" -V
+```text
+de/dt = v sin(ψ)
+dψ/dt = ω − κ v cos(ψ) / (1 − κ e)
 ```
 
-[传感器测试](../tests/sensing.cpp) 根据虚拟道路和主车姿态生成相机测点，没有向估计器传入真实横向、航向误差。目标用例覆盖雷达次序变化、突然切入、相机雷达侧向矛盾、恒转速时间补偿、双源过期、空列表和异常时钟。主入口测试人为给 GPS 增加偏差，使地图和相机推断出的偏差异号，检查 PID 转向及近距雷达触发 AEB。
+The integrator uses substeps of at most 20 ms and rejects a denominator below 0.25. Each valid lane measurement is advanced from its exposure time to the current frame. Corrections use gain `1 − exp(−Δexposure / 0.12 s)`. A lateral discrepancy above 1.6 m restarts the estimate. Prediction expires 0.30 s after the last accepted exposure.
 
-| 独立输入 | 本次离线观测 |
+The driver checks that lateral and heading differences from the local reference are below 0.65 m and 0.18 rad. A lane change, evasive offset or inconsistent estimate keeps steering on the planned reference. In telemetry, `camera_lane` means the lane estimate contributed to control. It can include a short inertial prediction. `control_error_m` and `control_heading_rad` give the errors actually used by the steering loop. The [steering study](tuning.md) evaluates the resulting trajectory independently.
+
+## Aligning and matching objects
+
+Reconstruct the rear-axle pose at capture by integrating backwards at constant speed and yaw rate. Add ego translation to the relative velocity before rotating into world axes. Propagate each object's position and velocity to the control time using its acceleration. This places asynchronous detections on a common time base.
+
+A candidate pair must have the same class, center separation below 1.5 m and velocity difference below 4 m/s. Lateral separation must be at most 0.65 m and lateral velocity disagreement at most 1.5 m/s. The lateral checks help keep a sudden cut-in separate from a car traveling alongside.
+
+Sort pairs by `distance + 0.18 s × velocity difference` and accept the lowest-cost still-unassigned pair at each step. Radar contributes 75% of longitudinal position, 25% of lateral position, 80% of velocity and 75% of acceleration. The camera supplies the matched heading. Use the larger length and width. Keep unmatched detections immediately. The algorithm makes one-frame associations without maintaining multi-frame identities. Misclassification can leave duplicates.
+
+During normal road driving, one usable object stream can carry the frame. A valid empty list is distinct from a failed stream. Loss of both streams, invalid inertial data or a non-increasing clock triggers braking. The driver discards the lane filter after an invalid input so that a rejected measurement cannot seed the next prediction. The [platform adapter](simone.md) also checks completeness before authorizing lane changes or parking. Verify actual side and rear coverage before interpreting a clear detection list.
+
+## Reproduce the measurements
+
+After the [offline build](../README.md), run the focused tests from the repository root.
+
+```sh
+ctest --test-dir build -C Release -R "^(sensing|hazard_regression)$" -V
+```
+
+The [sensor test](../tests/sensing.cpp) generates points from world geometry and vehicle pose. It never passes the desired lateral or heading error to the estimator. These values come from the Release run.
+
+| Input | Measured output |
 | --- | --- |
-| 直路、双侧各一个离群点、左线逆序 | 横向偏差 0.3400 m，航向偏差 0.0450 rad |
-| 半径 50 m 正向弯道 | 拟合曲率 0.02047 m⁻¹ |
-| 每 40 ms 交替加入 ±0.10 m 横向偏置，80 帧中去掉前 10 帧 | 滤波后 RMSE 0.01655 m |
-| 主入口 GPS 与相机偏差异号，随后雷达发现近障 | 首帧前轮角 −0.0375 rad，下一帧制动 1.0 |
+| Straight road, one outlier on each side, left boundary in reverse order | Lateral error 0.3400 m and heading error 0.0450 rad |
+| No new boundaries for 120 ms at 8 m/s and 0.2 rad/s yaw rate | Predicted lateral error 0.394689 m. The estimate expired by 340 ms. |
+| Left bend of radius 50 m | Fitted curvature 0.0204705 m⁻¹ |
+| Alternating ±0.10 m boundary bias at 40 ms intervals | Filtered RMSE 0.0165467 m over the last 70 of 80 samples |
+| GPS offset −0.20 m and camera estimate +0.26 m, followed 50 ms later by a radar object 6 m ahead | First steering command −0.00375 rad. The next frame requested full braking and zero throttle. |
 
-[泊车测试](parking.md) 另将邻车、道路边界转为车体坐标检测，经融合后驱动闭环。上述试验使用合成观测。它们不能证明竞赛中的相机、雷达安装位置、时间基准、整车参数及实际控制方向已标定。
+The first steering command reflects the 5 ms startup limit. The tests also reverse radar order, inject a cut-in and contradicting lateral observations, rotate the vehicle during a delayed detection and distinguish missing data from valid empty lists. [Hazard checks](../tests/hazards.cpp) confirm that a rejected frame leaves no lane prediction. The [parking tests](parking.md) use body-frame observations of adjacent vehicles and boundaries. These are synthetic measurements. Vehicle geometry, sensor coverage, clock alignment and steering sign still require platform calibration.
 
-## 实现参考
+## Method reference
 
-对照了 [OpenCV 4.11.0 的 fitLine2D](https://github.com/opencv/opencv/blob/4.11.0/modules/imgproc/src/linefit.cpp#L310-L415) 对离群值的处理。它为直线提供多种 M 估计权重和迭代拟合，适合局部直线。这里独立实现了确定性的二次候选、内点筛选、带距离权重的重拟合及曲率换算。该源文件保留 Intel Corporation 2000 年的[原文件许可](https://github.com/opencv/opencv/blob/4.11.0/modules/imgproc/src/linefit.cpp#L1-L37)，仓库根目录为 [Apache-2.0](https://github.com/opencv/opencv/blob/4.11.0/LICENSE)。本工程未复制 OpenCV 代码，也不依赖其库文件。
-
-## 时间戳分离
-
-`Sensors::lineAge` 表示车道线相对当前主车数据的年龄。SDK 以车道线自身时间换算后轴坐标，再按该年龄传播。未提供独立时刻的同步夹具沿用 `cameraAge`。相同曝光只参与一次更新，超过 150 ms 的边线不能修正估计。
+[OpenCV 4.11.0 fitLine2D](https://github.com/opencv/opencv/blob/4.11.0/modules/imgproc/src/linefit.cpp#L310-L415) illustrates iterative line fitting with robust M-estimator weights. Its implementation carries the [original Intel notice](https://github.com/opencv/opencv/blob/4.11.0/modules/imgproc/src/linefit.cpp#L1-L37) alongside the project's [Apache-2.0 license](https://github.com/opencv/opencv/blob/4.11.0/LICENSE). The deterministic quadratic candidates, weighted refit and parallel-curve conversion here were implemented independently. No OpenCV code or library is required.

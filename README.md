@@ -4,9 +4,9 @@ How should a car keep its lane while the lead vehicle cuts in, brakes, or clears
 
 I led lane-keeping control in a four-person competition team. My main design problem was steering through bends without amplifying small errors in the lane estimate. Here, the same driver also has to decide when an emergency stop takes priority over following a lead vehicle.
 
-![Top-down simulation of the parking trajectory, vehicle footprint, signed speed and front wheel angle](assets/parking.gif)
+![Measured entry paths and signed speeds for a 5.8 m parallel bay, with and without a pull-up](assets/compare.png)
 
-*Offline simulation, accelerated playback.* The black dot is the rear axle reference. Green shows forward travel and amber shows reverse. In the default run the car stayed in the bay for 10.30 s, then drove out. [Recreate the animation from the CSV](docs/verification.md#parking-replay).
+In a 5.8 m bay, the 4.5 m vehicle could stop inside the markings yet miss the center by 0.6033 m. I added an optional pull-up and a speed profile that tapers before each stop. With the same initial pose the error fell to **0.0030 m**. The closest body-to-obstacle gap increased from 0.1751 to 0.2011 m. The maneuver took 20.8 s longer and used two more shifts. [Recreate this comparison](docs/parking.md).
 
 ## Run the controller
 
@@ -19,7 +19,7 @@ cd simone-adas
 .\build\Release\adas_offline.exe --task all --config .\config\default.conf
 ```
 
-The verification script builds the project and runs CTest. The executable prints four summaries and exits. The offline build needs no SimOne files or network access. All **41 synthetic scenario groups** passed. The adapter has been compiled and linked against a reference interface. Live competition scenarios still require the licensed platform.
+The verification script builds the project and runs CTest. The executable prints four summaries and exits. To try the pull-up, run `.\build\Release\adas_offline.exe --task compact --config .\config\centred.conf`. The offline build needs no SimOne files or network access. All **41 synthetic scenario groups** passed. The adapter has been compiled and linked against a reference interface. Live competition scenarios still require the licensed platform.
 
 ![Four measured offline trajectories at 50 ms intervals, showing lateral error, stopping and restart, following gap, and a parking maneuver](assets/offline.png)
 
@@ -62,18 +62,26 @@ ctest --test-dir build --output-on-failure --output-junit results.xml
 python scripts/measure.py build/results.xml build/measurements.md
 ```
 
-Choose a fresh trace filename for each run or omit `--trace`. Select `lka`, `aeb`, `acc` or `apa` to run one task. On Windows with MinGW, keep the matching runtime libraries on PATH or use the [static build flags](docs/verification.md). CTest registers **67 tests** with Python available, including 17 checks of the separate historical experiment. Three additional checks are available with the SDK.
+Choose a fresh trace filename for each run or omit `--trace`. Select `lka`, `aeb`, `acc`, `apa` or `compact` to run one task. On Windows with MinGW, keep the matching runtime libraries on PATH or use the [static build flags](docs/verification.md). CTest registers **77 tests** with Python available, including 17 checks of the separate historical experiment. Three additional checks are available with the SDK.
 
 | Question | Offline evidence | Details |
 | --- | --- | --- |
-| How does steering respond to disturbances? | Across two variants of cases 04, 05, 06 and 19, worst lateral RMSE was 0.0355 m and peak deviation was 0.1530 m. | [Scenario data](docs/offline-results.md) · [PID sweep](docs/tuning.md) |
+| How does steering respond to disturbances? | Across two variants of cases 04, 05, 06 and 19, worst lateral RMSE was 0.0377 m and peak deviation was 0.1667 m. | [Scenario data](docs/offline-results.md) · [PID sweep](docs/tuning.md) |
 | Does the car brake and resume? | In the short AEB demo the closest gap to the stopped car was 3.90 m. The adjacent car passed at 1.80 m. The car held still for 3.80 s and resumed driving. | [Runner](apps/offline.cpp) |
 | Can it follow a moving vehicle? | The short ACC demo reached a minimum gap of 21.86 m and returned to 11.1 m/s after the lead vehicle departed. | [Control logic](docs/architecture.md) |
-| Can it park, wait and exit? | All eight primary parking trials passed, with holds of 10.22–10.25 s. In the tightest parallel bay, the car stopped 0.60 m off centre to preserve turning space. | [Parking geometry](docs/parking.md) · [All 41 cases](docs/scenario-matrix.md) |
+| Can it park, wait and exit? | All eight primary parking trials passed, with holds of 10.22–10.25 s. The centering configuration kept the error below 4 mm across 50 regression runs and 96 additional layouts and timing variants. | [Parking geometry](docs/parking.md) · [All 41 cases](docs/scenario-matrix.md) |
 
 The [hazard tests](tests/hazards.cpp) cover a vehicle crossing the planned lane between prediction samples, invalid data entering the lane estimator and a parking request with no feasible bay. The driver keeps the brakes applied after a failed search until a new mission starts.
 
 The [tests](tests) run 39 road groups twice and two parking groups four times each, giving **86 closed-loop trials**. Each group is counted once in CTest. A separate test covers 42 parallel parking runs with different bay lengths, orientations and time steps. These results describe the synthetic plant. Tire slip, brake delay, camera coverage and the actual map still need platform validation.
+
+I also ran [1,000 additional road trials](docs/validation.md), including 256 held back until the road controller was fixed. The original controller completed 215 of those 256 without violating an assertion. The revised version completed 256. It slows down earlier near opposing traffic, even in some encounters where the other driver stays in lane.
+
+## Parking replay
+
+![Top-down simulation of the parking trajectory, vehicle footprint, signed speed and front wheel angle](assets/parking.gif)
+
+*Offline simulation, accelerated playback.* The black dot is the rear axle reference. Green shows forward travel and amber shows reverse. In the default run the car stayed in the bay for 10.30 s, then drove out. [Recreate the animation from the CSV](docs/verification.md#parking-replay).
 
 ## Historical lane-keeping experiment
 

@@ -13,6 +13,8 @@ void Config::validate() const {
                      lineMargin, clearTime, lookTime, kp, ki, kd, headingGain, parkSearchWindow})
         if (!(v > 0 && v <= 100))
             throw std::invalid_argument("Expected a finite positive vehicle or control parameter");
+    if (parkShiftBudget != 2 && parkShiftBudget != 4)
+        throw std::invalid_argument("Parking shift budget must be 2 or 4");
     if (maxSteer > 1.3 || maxBrake < comfort || front < wheelbase || queueGap < gap)
         throw std::invalid_argument("Inconsistent vehicle or control limits");
 }
@@ -24,7 +26,9 @@ Config Config::load(const char* path) {
     if (!input)
         throw std::runtime_error("Cannot open configuration");
     Config c;
-    std::map<std::string, double*> fields = {{"wheelbase", &c.wheelbase},
+    double budget = c.parkShiftBudget;
+    std::map<std::string, double*> fields = {{"parkShiftBudget", &budget},
+                                             {"wheelbase", &c.wheelbase},
                                              {"width", &c.width},
                                              {"parkSearchWindow", &c.parkSearchWindow},
                                              {"front", &c.front},
@@ -66,6 +70,9 @@ Config Config::load(const char* path) {
     }
     if (input.bad())
         throw std::runtime_error("Cannot read configuration");
+    if (std::floor(budget) != budget)
+        throw std::runtime_error("Expected an integral shift budget");
+    c.parkShiftBudget = static_cast<int>(budget);
     c.validate();
     return c;
 }

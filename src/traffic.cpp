@@ -100,6 +100,91 @@ const Track* Traffic::ahead(double lane, const Config& c) const {
     }
     return lead;
 }
+// Look for a second oncoming vehicle about to pass the first with very
+// little lateral separation. If no legal escape lane is available, reserve
+// enough distance to brake before a possible side-swipe drives one inward.
+// Evaluate the closest exposure on each side to keep the scan linear.
+PassRisk Traffic::opposingRisk(double lane, const Frame& f, const Config& c) const {
+    const double v = std::max(0., f.ego.speed);
+    const Road& r = f.road;
+    PassRisk risk;
+    bool left = false, right = false;
+    for (int side : {-1, 1}) {
+        const Track* nearCar = nullptr;
+        for (const auto& a : tracks) {
+            const double offset = (a.d - lane) * side;
+            if (a.kind != Kind::Car || a.longitudinal >= -2 || a.s <= 0 ||
+                offset < r.laneWidth / 2 || offset > 1.5 * r.laneWidth ||
+                a.gap(c) > (v - a.longitudinal) * c.horizon)
+                continue;
+            if (!nearCar || a.gap(c) < nearCar->gap(c) ||
+                (a.gap(c) == nearCar->gap(c) && a.longitudinal < nearCar->longitudinal))
+                nearCar = &a;
+        }
+        // A lane which only becomes free because of the current braking
+        // is not a usable escape at the speed we would resume.
+        const double resume = std::min({c.cruise, r.limit, v + c.maxAccel * c.mergeTime});
+        const double escape = lane - side * r.laneWidth;
+        if (!nearCar || ((side > 0 ? r.canRight : r.canLeft) &&
+                         available(escape, v, c) && available(escape, resume, c)))
+            continue;
+        const auto& a = *nearCar;
+        for (const auto& b : tracks) {
+            if (b.kind != Kind::Car || b.longitudinal >= a.longitudinal ||
+                b.s < a.s || (b.d - a.d) * side <= 0)
+                continue;
+            const double separation = b.s - a.s - a.halfLength - b.halfLength;
+            const double time = std::max(0., separation / (a.longitudinal - b.longitudinal));
+            // The front bumpers can already have met while the two
+            // vehicles still overlap longitudinally. Wait for both tails.
+            if (time > c.mergeTime ||
+                a.s + a.halfLength + c.rear <= (v - a.longitudinal) * time)
+                continue;
+            // A narrow gap alone misses a straddling vehicle on a wide
+            // lane. Check whether its inner side enters the lane of the
+            // slower car at the start of longitudinal overlap.
+            const double inside = side * (b.d - lane + time * b.lateral) - b.halfWidth;
+            const double lateral = std::abs(b.d - a.d + time * (b.lateral - a.lateral));
+            if (inside >= 1.5 * r.laneWidth && lateral >= a.halfWidth + b.halfWidth + c.gap)
+                continue;
+            // An oncoming car continues advancing during the stop. Leave a
+            // lane-width recovery interval under a triangular lateral speed
+            // profile, with observation and clearance delays.
+            const double recovery = 2 * std::sqrt(r.laneWidth / c.lateral) + c.lookTime + c.clearTime;
+            const double usable = a.gap(c) + a.longitudinal * recovery - c.gap;
+            const double need = usable <= 0 || v < 0.05 ? c.maxBrake :
+                                v * (0.5 * v - a.longitudinal) / usable;
+            risk.deceleration = std::max(risk.deceleration, std::min(c.maxBrake, need));
+            left |= side > 0;
+            right |= side < 0;
+        }
+    }
+    if (left == right)
+        return risk;
+
+    // Some steering travel is needed before a stop. Use the middle of
+    // the in-lane strip away from the threat, only if the full strip
+    // stays clear of neighbouring bodies over the prediction interval.
+    const int away = left ? -1 : 1;
+    const double room = std::max(0., 0.5 * (r.laneWidth - c.width) - 0.23);
+    const double travel = v * c.mergeTime + c.front;
+    for (const auto& other : tracks) {
+        const double end = other.s + other.longitudinal * c.mergeTime;
+        if (std::min(other.s, end) - other.halfLength > travel ||
+            std::max(other.s, end) + other.halfLength < -c.rear)
+            continue;
+        const double start = away * (other.d - lane);
+        const double finish = start + away * other.lateral * c.mergeTime;
+        if (std::max(start, finish) <= 0)
+            continue;
+        const double clearance = std::min(start, finish) - other.halfWidth - c.width / 2;
+        if (clearance < room + 0.25)
+            return risk;
+    }
+    risk.offset = away * room / 2;
+    return risk;
+}
+
 bool Traffic::available(double lane, double speed, const Config& c) const {
     for (const auto& t : tracks) {
         for (double time = 0; time <= c.mergeTime + 0.25; time += 0.2) {

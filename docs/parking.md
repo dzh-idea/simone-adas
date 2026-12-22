@@ -1,68 +1,81 @@
-# 低速泊车与驶出
+# Parking, alignment and exit
 
-## 任务与边界
+A vehicle can satisfy the four-corner containment test and still stop too far from the center of a tight parallel bay. I kept the original two-shift maneuver as a control and added a second policy that can reposition the vehicle after it stops. The planner selects a path from the observations. Neither policy reads a stored trajectory.
 
-这部分是本次重建增加的模块。省赛版《2025 年中国大学生工程实践与创新能力大赛虚拟仿真赛道评分与规则》印刷页 12、表 9 和表 10 描述了路右侧三个车位、两侧已有车辆的测试环境。车辆须倒入中间空位，停稳至少 10 s，再驶至终点线前。碰撞、用时超过 300 s 或停留不足 10 s 均计零，压道路边线扣 50 分，120 s 对应 200 分，每缩短完整 10 s 另加 10 分。详见[规则索引](rules.md)。三张旧截图均未显示这两项的成绩。
+![Measured trajectories, parked poses and speed profiles in the same compact bay](../assets/compare.png)
 
-[SimOne ADAS 官方示例 §1.5](https://simone-docs.51sim.com/20_Developer_Manual/12_Call_Example/12_1_algorithm-examples/12_1_1_adas-algorithm-example/) 介绍了 AVP 搜索停车区域和泊车的流程，页面未给出本届两种停车形式的停留及驶出验收逻辑。本模块对这两步做了单独实现。实际平台计分和实际可用的接口以竞赛环境为准。
+## Run the comparison
 
-## 输入、状态和几何
-
-- [公共接口](../include/adas/types.hpp) 使用 m、s、rad，局部坐标系左转为正。主车定位在后轴中心，`Config.front` 和 `rear` 分别是后轴到前、后保险杠的距离。环境目标和车位位置都是矩形中心。
-- 调用方在明确的泊车任务期间每帧提供 `Frame.parkingExit`，其位置为车头到终点线前留出停车余量后的后轴坐标，朝向沿通道离开方向。通道参考线经过此点。需要在换任务时调用 `Driver::reset()`。场景编号和目标数量不参与控制。
-- `Frame.bays` 包含候选车位的中心、长轴角度、长和宽。可从[地图车位列表](https://simone-docs.51sim.com/en/api/cpp/hdmap/parking/index.html)取得车位并用边界四角计算几何。对照实际 SDK 版本核验边界顺序、车辆坐标原点、角度及车长。已停车的车、行人和不可穿越的边界均须来自输入。测试用薄矩形表示道路边缘，只有传入相应几何后控制器才能检查这些边界。
-- [规划和控制](../src/parking.cpp) 按距离检查候选位，拒绝尺度、方向、障碍占用或连接轨迹不合格的候选。若当前无法规划，保持制动和双闪，在新观测下重新搜索。
-
-状态按 `Search → Approach → Enter → Hold → Depart → Finish → Done` 推进。几何从目标车位后轴姿态向通道求解。倒入共用出库曲线的反向采样，车轮转角的正负由车身相对路径的曲率决定，跟踪过程使用每帧新测位姿。
-
-1. 最小转弯半径由 `wheelbase / tan(maxSteer)` 决定。对多个可行半径、通道侧向位置和停车姿态逐个试算。前进到换挡点及回到终点采用三次 Hermite 曲线，检查沿程单调性和曲率。
-2. 垂直位从车位向外生成直线和与通道相切的圆弧。转过角度 θ 的圆弧消耗横向距离 `R (1 − cos θ)`，其余位移由沿车位长轴的直线承担。
-3. 平行位用转向相反的两段等半径圆弧。对停车后轴到选定通道的横向距离 D，单段转角满足 `cos θ = 1 − D / (2R)`。在不越出车位的前提下，允许停车中心向车尾和通道方向偏移，给前车留出转弯空间。
-4. 路径按约 5 cm 或更细的间距采样，对整车和障碍矩形做分离轴检查，常规候选的规划余量为 16 cm，新增的斜向候选要求 20 cm。换入倒挡前再检查整段倒车路径的静态占用。行驶时每帧用实测车身和未来 1.5 s 的轨迹检查动态目标，余量 8 cm。目标采用恒加速度外推，主车采样停止、半速、全速三种进度。冲突时优先制动，解除后恢复跟踪。
-5. 最近点投影得到横向误差和航向误差，前馈曲率叠加横向反馈、按挡位修正符号的航向反馈。转角与转速受限，曲率跳变处停稳调整。通道限速 2.2 m/s，进出库限速 1 m/s，近终点按剩余弧长减速。段末距离阈值 11 mm，停稳阈值 0.01 m/s，换挡前至少稳定 0.2 s。变挡帧保持制动。
-6. 全车进入车位、对正且停稳后，用仿真时间连续计满 10.2 s。多出的 0.2 s 是采样余量。丢失有效状态或时间不连续将重置计时，保持制动和此前的挡位、转角。完成后保持制动。
-
-## 离线复现
-
-按根目录 README 配置并构建工程后运行以下命令。
+Use the [Ninja build](../README.md#reproduce-the-experiments). On a Visual Studio build, the corresponding executable is `build/Release/adas_offline.exe`. The plotting step needs Python 3.9+ and Matplotlib. Choose fresh file names for the traces and image.
 
 ```sh
-ctest --test-dir build -C Release -R "^scenario_0[78]$" -V
+./build/adas_offline --task compact --config config/default.conf --trace build/direct.csv
+./build/adas_offline --task compact --config config/centred.conf --trace build/centred.csv
+python -m pip install "matplotlib>=3.6"
+python scripts/compare_parking.py build/direct.csv build/centred.csv build/compare.png
+ctest --test-dir build -C Release -R "^parking_" -V
 ```
 
-[测试](../tests/parking.cpp) 以主入口 `Driver::step` 的输出驱动独立的运动学自行车模型，同步与单模块输出逐帧比对。标准、旋转和紧凑组通过[相机与雷达目标融合](sensing.md)传入理想全向观测，主入口没有直接接收世界坐标目标列表。故障组用世界坐标目标逐帧注入异常。每个控制周期积分四次，独立投影车身四角，断言邻车、临时行人和道路边缘均未相交，检查进出库方向、转角变化率、刹车与油门互斥、连续停留、终点线净距与结束状态。每个任务还注入满位、尺寸不够、感知无效和缺少泊车授权的反例。
+The plot follows the body center during entry. Each cross marks the target. The two speed traces include entry, wait and exit at 50 ms intervals. The [CLI](../apps/offline.cpp) and the [test harness](../tests/parking.cpp) time the dwell separately. The comparison below uses the test harness throughout.
 
-以下为本次 g++ 15.2、C++17、Release 运行的仿真秒数。四列夹具分别是标准右侧车位、旋转镜像并注入故障、改变道路朝向和步长、缩小通道和车位。故障组包含换挡前阻塞和行人横穿、倒车时 GPS 失效、停留时丢失目标观测。夹具几何是工程设计值，正式地图尺寸仍需联机核对。
+## One tight bay
 
-| 任务 | 标准 50 ms | 故障 20 ms | 旋转 80 ms | 紧凑 50 ms | 连续停稳最短 | 最小分离下界 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 07 垂直 | 61.20 s | 67.84 s | 61.76 s | 59.60 s | 10.22 s | 0.2102 m |
-| 08 平行 | 59.15 s | 65.46 s | 59.68 s | 57.15 s | 10.22 s | 0.1656 m |
+The bay is 5.8 × 2.5 m. Both runs use the same 4.5 × 1.8 m vehicle and occupied neighbors. Body-center offsets use the bay axes. The exit uses the rear axle.
 
-`min_gap_m` 是车身与所有输入矩形之间沿分离轴投影间隙的下界，含边界薄矩形。`min_edge_m` 是四角到道路边缘的最小法向余量。`line_gap_m` 是全程车身四角到终点线最近的纵向余量。八次运行都只在停稳后换挡两次，终点后轴误差均小于 1 cm。
+| Measurement | Two shifts | Four shifts allowed |
+| --- | ---: | ---: |
+| Signed longitudinal offset (m) | −0.5480 | −0.0029 |
+| Signed lateral offset (m) | +0.2524 | +0.0007 |
+| Center error (m) | 0.6033 | 0.0030 |
+| Absolute heading error (rad) | 0.0020 | 0.0004 |
+| Minimum body-to-obstacle gap (m) | 0.1751 | 0.2011 |
+| Minimum road-edge margin (m) | 0.5239 | 0.2736 |
+| Peak absolute acceleration (m/s²) | 3.5704 | 1.7398 |
+| Peak discrete jerk (m/s³) | 71.4078 | 4.0000 |
+| Continuous hold (s) | 10.25 | 10.25 |
+| Exit position error (m) | 0.0010 | 0.0029 |
+| Total time (s) | 57.15 | 77.95 |
 
-**失败与修复**　平行紧凑输入采用 5.8 m 车位长度、2.5 m 宽度、2.9 m 中心横距、另一侧路边距 2.8 m，车辆长 4.5 m、宽 1.8 m。最初只按固定步长枚举后移量，无法选出满足规划余量的车位内姿态，仿真 300 s 仍在搜索，测试退出码 1。改用实际剩余长宽生成边界候选，并重新检查全轨迹后，同输入用时 57.15 s，最小分离下界 0.1751 m。该输入保留在 08 的最后一组。两项最终退出码均为 0。
+The extra positioning improves the parked pose. It also consumes road-edge margin, adds 20.80 s and slightly increases the final exit error. Use the default configuration when the shift count matters. See [competition rules](rules.md) and check the shift and time limits for the actual event.
 
-## 停车位置与安全间隙
+## How the planner works
 
-优先试算居中姿态。如果前角空间不足，平行位另试一个小幅斜向偏移。向通道移动的距离取 10 cm、允许后移量的一半和允许横移量中的最小值，向后移动这一距离的两倍。该候选只用最小转弯半径，仍逐点检查完整路径。检查未通过则继续原有候选序列。
+1. The [input frame](../include/adas/types.hpp) gives bay centers, headings, lengths and widths in meters and radians. Positive angles turn left. The ego pose is at the rear axle. The [planner](../src/parking.cpp) transforms the scene to aisle coordinates, ranks usable bays and rejects blocked, undersized or disconnected candidates.
+2. A finite geometric search checks straight segments and circular arcs against the vehicle dimensions, turning radius and obstacle rectangles. Parallel entry uses opposing arcs. The perpendicular case has its own approach geometry. Planned static clearance is 0.16 m. The moving obstacle check uses 0.08 m. Painted lines are separate from physical obstacles. The final parked body must fit inside the bay.
+3. The [default configuration](../config/default.conf) permits two shifts. The [alignment configuration](../config/centred.conf) permits four. An extra forward pull-up needs free space in front of the stopped car and a feasible retreat before departure. All direction changes occur at rest. The planner still selects two shifts where the direct route suffices.
+4. On a clear alignment leg the reference speed is `cap × tanh(2 × remaining / cap)`. The controller combines the derivative of that curve with speed feedback. It limits the nominal change in acceleration to `4 × dt` in SI units. Immediate braking takes precedence during loss of observations or an obstruction. A shift, saturation or discrete stop can also produce a larger finite difference.
+5. The car must hold continuously for at least 10 s. It follows the departure path to the requested exit and stops before the finish line. The independent vehicle model integrates four substeps per control period and checks the full oriented body, neighboring cars, pedestrians and road edges.
 
-在 6.3 m 的镜像故障组中，车身中心到车位中心的距离从 0.2916 m 降到 0.2189 m，最小分离下界由 0.1982 m 增到 0.2092 m。驶出后，后轴到出口的误差为 0.0066 m。这两个位置误差的参照点不同。5.8 m 紧凑位的中心偏移仍为 0.6033 m，车身四角均在车位内，不能据此声称车辆居中。
+## Repeatability and limits
 
-`ctest --test-dir build -C Release -R "^parking_clearance$" -V` 另跑 7 种长度、2 种道路方向和 3 种步长的 42 组组合。6.3 m 和 6.4 m 两种长度另有中心偏移小于 0.24 m、最小间隙大于 0.19 m 的联合断言。该组测试不计入原来的 86 次闭环。
+The eight [primary trials](offline-results.md#scenario_07) and 42 additional parallel runs retain their original two-shift assertions. `parking_centred` reuses all 50 configurations. Eighteen ran with two shifts and 32 used four. Both policies passed all 50. Mean center error fell from 0.2504 to 0.002934 m, while mean duration rose from 59.27 to 79.99 s. The mean minimum obstacle gap grew from 0.2259 to 0.2652 m. Eleven individual gaps decreased by up to 0.0049 m. The smallest measured gap was 0.1646 m before and 0.1644 m after. Two deliberate sensor and obstruction interventions in the alignment set reached 460 m/s³. They remain in the results.
 
-## 适用限制及参考实现
+The table reports RMS center error, maximum absolute center error and maximum absolute heading error at rest. The second set uses [36 additional inputs](../tests/validation.hpp) with changes to pitch, starting offset, heading, orientation, reflection and sampling period. These inputs are fixed for regression. Both modes completed all 36. A third set of 60 was drawn only after the control code was frozen. Both modes completed all 60.
 
-本实现针对近直线通道、矩形车位与低速车辆。圆弧族不能保证发现所有狭窄场地的多次揉库路径。分段允许停车调整方向，动态预测采用有限采样，无法证明任意连续运动的无碰撞性。执行中持续堵塞或偏离过大时会停车等待。离线模型未包含轮胎侧滑、制动迟滞、坡度和传感器噪声，也不验证平台的转向比例、挡位执行和定位基准。上述数据仅是合成场景离线结果。
+| Set | Count | Center RMS (m), direct → aligned | Peak (m) | Peak heading (rad) |
+| --- | ---: | ---: | ---: | ---: |
+| Primary perpendicular | 4 | 0.00655 → 0.00307 | 0.0079 → 0.0037 | 0.0011 → 0.0009 |
+| Primary and extra parallel | 46 | 0.35537 → 0.00293 | 0.6033 → 0.0033 | 0.0045 → 0.0018 |
+| Additional perpendicular | 12 | 0.00590 → 0.00288 | 0.0083 → 0.0030 | 0.0002 → 0.0001 |
+| Additional parallel | 24 | 0.45224 → 0.00291 | 0.6277 → 0.0032 | 0.0044 → 0.0017 |
+| Final perpendicular | 20 | 0.00480 → 0.00281 | 0.0081 → 0.0030 | 0.0003 → 0.0001 |
+| Final parallel | 40 | 0.44769 → 0.00291 | 0.6350 → 0.0033 | 0.0040 → 0.0018 |
 
-- [Autoware，TIER IV，geometric_parallel_parking.cpp，0ecf0e0e](https://github.com/autowarefoundation/autoware_universe/blob/0ecf0e0e3593354d18584d290b68fb7547e8d7aa/planning/behavior_path_planner/autoware_behavior_path_planner_common/src/utils/parking_departure/geometric_parallel_parking.cpp)，Apache-2.0。阅读了 `planOneTrial` 求两个圆心与半径、车角到边界余量检查及生成反向路径的逻辑。该实现能适配不同始末航向，依赖 ROS 和 Lanelet2。本模块用局部通道坐标、等半径约束和整车矩形复核，另实现垂直车位。
-- [PythonRobotics，Zheng Zh，hybrid_a_star.py，ef64608c](https://github.com/AtsushiSakai/PythonRobotics/blob/ef64608ceb0012f2a0b3d532fddc80243e807cfa/PathPlanning/HybridAStar/hybrid_a_star.py) 及 [car.py](https://github.com/AtsushiSakai/PythonRobotics/blob/ef64608ceb0012f2a0b3d532fddc80243e807cfa/PathPlanning/HybridAStar/car.py)，[MIT](https://github.com/AtsushiSakai/PythonRobotics/blob/ef64608ceb0012f2a0b3d532fddc80243e807cfa/LICENSE)，Atsushi Sakai 与贡献者。阅读了运动原语、换向代价、解析连接和圆形粗筛后检查障碍点的逻辑。混合 A* 能探索多次换向，算量受网格和动作分辨率影响。本模块搜索有限几何参数，使用矩形与矩形碰撞检测，无 SciPy 依赖。
-- 上述实现用于算法对照。代码独立编写，未复制源码或二进制。
+Across the final 60 runs the smallest obstacle gap grew from 0.1449 to 0.1860 m. Peak acceleration fell from 8 to 1.7682 m/s² and peak discrete jerk from 340.38 to 10.58 m/s³. Both peak values refer to unobstructed entries and exits. The 0.16 m static planning margin applies to candidate geometry. Closed-loop tracking can reduce that margin. The tests independently enforce an actual obstacle and road-edge gap above 0.08 m throughout every run.
 
-## 反向滚动与出口变化
+Run the 96 additional inputs with both configurations to reproduce the comparison. Rows 0–35 are the first set and 36–95 are the final set.
 
-已规划路径绑定原出口位姿。若出口变化超过 0.01 m 或 0.01 rad，或沿当前挡位的有向车速低于 −0.01 m/s，保持当前挡位、制动并告警。更换任务前重置控制器。异常时刻不能把上次有效时钟往回改写。
+```sh
+./build/parking_tests holdout config/default.conf
+./build/parking_tests holdout config/centred.conf
+```
 
-## 无可行解
+The tests use a kinematic model with accurate local poses. They cannot establish millimeter accuracy under tire slip, imperfect dimensions, actuator lag or real localization noise. No platform parking score is available.
 
-`parkSearchWindow` 默认 8 s。搜索期间无可行路径就保持制动。超时后报告 `park-infeasible` 并保持危险警示灯，须重置为新任务，迟到的可用车位不能触发自动恢复。SDK 循环先发送制动，再结束失败任务。见[回归用例](../tests/hazards.cpp)。
+## Failure behavior
+
+If a bay becomes occupied during approach, the driver brakes and waits at rest before choosing a new feasible bay. `parking_reselect` introduces a blocker while the car is moving. A displaced exit, reverse roll against the selected gear or overshoot at the endpoint causes a guarded stop. The driver keeps its selected gear while braking. If the search window expires (8 s by default), `park-infeasible` latches the hazard lights. A late observation cannot start the car again. Reset for a new mission. The [hazard tests](../tests/hazards.cpp) exercise failure and reset.
+
+## Technical references
+
+The [SimOne ADAS example](https://simone-docs.51sim.com/20_Developer_Manual/12_Call_Example/12_1_algorithm-examples/12_1_1_adas-algorithm-example/) and [parking map interface](https://simone-docs.51sim.com/en/api/cpp/hdmap/parking/index.html) describe the platform inputs. I compared the geometric approach in [Autoware, TIER IV](https://github.com/autowarefoundation/autoware_universe/blob/0ecf0e0e3593354d18584d290b68fb7547e8d7aa/planning/behavior_path_planner/autoware_behavior_path_planner_common/src/utils/parking_departure/geometric_parallel_parking.cpp) (Apache-2.0) with the grid search and collision checks in [PythonRobotics](https://github.com/AtsushiSakai/PythonRobotics/blob/ef64608ceb0012f2a0b3d532fddc80243e807cfa/PathPlanning/HybridAStar/hybrid_a_star.py) and its [vehicle model](https://github.com/AtsushiSakai/PythonRobotics/blob/ef64608ceb0012f2a0b3d532fddc80243e807cfa/PathPlanning/HybridAStar/car.py) by Atsushi Sakai and contributors ([MIT](https://github.com/AtsushiSakai/PythonRobotics/blob/ef64608ceb0012f2a0b3d532fddc80243e807cfa/LICENSE)). This implementation uses a bounded search in aisle coordinates with oriented rectangles. It includes no source or binaries from either planner.

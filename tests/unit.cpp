@@ -14,7 +14,7 @@ void require(bool pass, const char* message) {
 int application(int argc, char** argv) try {
     require(argc == 2, "supply config");
     Config c = Config::load(argv[1]);
-    require(c.maxBrake > c.comfort && c.gap < 1, "config values");
+    require(c.maxBrake > c.comfort && c.gap < 1 && c.parkShiftBudget == 2, "config values");
     Route path;
     require(!path.replace({}) && !path.replace({{1, 2}}) && !path.replace({{1, 1}, {1, 1}}),
             "empty route");

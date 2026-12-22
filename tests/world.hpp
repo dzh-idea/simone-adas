@@ -23,7 +23,7 @@ struct Map {
         samples.push_back(pos);
         for (int i = 0; i < static_cast<int>(length * 2); ++i) {
             double s = i * 0.5, k = 0;
-            if (radius > 0 && s >= 30 && s < 30 + std::min(radius * 2.45, 110.))
+            if (radius != 0 && s >= 30 && s < 30 + std::min(std::abs(radius) * 2.45, 110.))
                 k = 1 / radius;
             if (city) {
                 double station = std::fmod(s, 920.);
