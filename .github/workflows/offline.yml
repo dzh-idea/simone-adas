@@ -54,6 +54,11 @@ jobs:
           python-version: "3.12"
       - name: Verify the Visual Studio build without the SDK
         shell: pwsh
-        run: ./scripts/verify.ps1
+        run: |
+          ./scripts/verify.ps1
+          $generator = Get-Content build/CMakeCache.txt | Where-Object { $_ -match '^CMAKE_GENERATOR:INTERNAL=' }
+          if ($generator -notmatch '=Visual Studio (17 2022|18 2026)$') { throw "Unexpected generator $generator" }
+          [xml]$results = Get-Content -Raw build/results.xml
+          if ([int]$results.testsuite.tests -lt 77) { throw "Incomplete offline suite" }
       - name: Validate the scenario report
         run: python scripts/measure.py build/results.xml build/measurements.md

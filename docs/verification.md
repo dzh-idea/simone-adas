@@ -2,11 +2,14 @@
 
 Start in a clean checkout. Run one of the builds in the [main guide](../README.md). On Windows, verify that the executable matches the configured generator. A Visual Studio build places the demo in `build/Release/`. A single-configuration Ninja build uses `build/`. Never reuse a build tree across generators or development kits.
 
+The [Windows verification script](../scripts/verify.ps1) discovers the x64 C++ workload with `vswhere` and checks the available generators. Visual Studio 2022 needs CMake 3.21+ here. The [Visual Studio 2026 generator](https://cmake.org/cmake/help/latest/generator/Visual%20Studio%2018%202026.html) requires CMake 4.2 or later. When the CMake on `PATH` lacks the generator, the script also checks the bundled copy. The SDK comparison below used Visual Studio 2022.
+
 ## Tested configurations
 
 | Build | Test count with Python | Coverage |
 | --- | ---: | --- |
 | GNU C++ 15.2, Ninja, Release | 77 | Standard library core, offline scenarios, legacy comparisons |
+| GNU C++ 9.3, Ubuntu 20.04, Ninja, Release | 77 | Offline Linux build, legacy comparison, plots and parking demo |
 | MSVC 19.42 x64, Release | 77 | Same suite, native Windows paths |
 | MSVC x64 with reference import libraries, Release and Debug | 80 each | Adds SDK conversion, session lifecycle and synthetic closed-loop driving |
 

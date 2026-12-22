@@ -10,7 +10,7 @@ In a 5.8 m bay, the 4.5 m vehicle could stop inside the markings yet miss the ce
 
 ## Run the controller
 
-**Start offline on Windows** with Visual Studio 2022, the C++ desktop workload, Windows SDK and CMake 3.21+. Run these commands in PowerShell. Install Python 3.9+ before configuring for the complete test suite.
+**Start offline on Windows** with the Desktop development with C++ workload and the Windows SDK. Use Visual Studio 2022 with CMake 3.21+ or Visual Studio 2026 with CMake 4.2+. Run these commands in PowerShell. Install Python 3.9+ before configuring for the complete test suite.
 
 ```powershell
 git clone https://github.com/dzh-idea/simone-adas.git
